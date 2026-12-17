@@ -37,7 +37,8 @@ OUT_H = int(os.environ.get("OUT_H", "540"))
 DEFAULT_MIN = int(os.environ.get("DEFAULT_MINUTES", "10"))
 os.makedirs(CACHE, exist_ok=True)
 
-W, H, FPS = 1280, 720, 24                      # internal canvas (layout is designed for this)
+W, H = 1280, 720
+FPS = int(os.environ.get("FPS", "12"))                       # internal canvas (layout is designed for this)
 MAX_UPLOAD = int(float(os.environ.get("MAX_MB", "20")) * 1024 * 1024)   # final video is compressed above this
 SHAPES = ("rect", "circle", "triangle", "cylinder", "arrow")
 API = f"https://api.telegram.org/bot{TOKEN}"
@@ -412,13 +413,18 @@ def dur(p):
         ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", p]).decode().strip())
 
 
-FC = ("[0:v]scale=1408:792,crop=1280:720:'64+sin(t*0.5)*50':'36+cos(t*0.4)*25'[bg];"
-      "[1:v]format=rgba[old];"
-      "[2:v]format=rgba,fade=t=in:st=0.3:d=1:alpha=1[new];"
-      "[3:v]format=rgba[hud];"
-      "[bg][old]overlay=x='-sin(t*0.5)*18':y='-cos(t*0.4)*10'[a];"
-      "[a][new]overlay=x='-sin(t*0.5)*18':y='-cos(t*0.4)*10'[b];"
-      f"[b][hud]overlay=0:0,scale={OUT_W}:{OUT_H},format=yuv420p[v]")
+def make_fc(ow, oh):
+    """Filter graph that works directly at output size (much less RAM than 1280x720 RGBA layers)."""
+    k = ow / W
+    bw, bh = int(ow * 1.1) // 2 * 2, int(oh * 1.1) // 2 * 2
+    return (f"[0:v]scale={bw}:{bh},crop={ow}:{oh}:'{(bw - ow) / 2:.1f}+sin(t*0.5)*{(bw - ow) / 2 * .8:.1f}'"
+            f":'{(bh - oh) / 2:.1f}+cos(t*0.4)*{(bh - oh) / 2 * .8:.1f}'[bg];"
+            f"[1:v]scale={ow}:{oh},format=rgba[old];"
+            f"[2:v]scale={ow}:{oh},format=rgba,fade=t=in:st=0.3:d=1:alpha=1[new];"
+            f"[3:v]scale={ow}:{oh},format=rgba[hud];"
+            f"[bg][old]overlay=x='-sin(t*0.5)*{18 * k:.1f}':y='-cos(t*0.4)*{10 * k:.1f}'[a];"
+            f"[a][new]overlay=x='-sin(t*0.5)*{18 * k:.1f}':y='-cos(t*0.4)*{10 * k:.1f}'[b];"
+            f"[b][hud]overlay=0:0,format=yuv420p[v]")
 
 
 def tts(txt, mp3):
@@ -440,15 +446,25 @@ def make_scene(ch, parts, idx, title, i, total, d, out):
     tts(txt, mp3)
     t = dur(mp3) + 0.6
     render(parts, idx, title, ch["title"], i + 1, total, d)
-    cmd = ["ffmpeg", "-y", "-v", "error"]
-    for name in ("bg", "old", "new", "hud"):
-        cmd += ["-loop", "1", "-framerate", str(FPS), "-t", f"{t:.2f}", "-i", f"{d}/{name}.png"]
-    cmd += ["-i", mp3, "-filter_complex_threads", "1", "-filter_complex", FC,
-            "-map", "[v]", "-map", "4:a", "-af", "apad",
-            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "30", "-threads", "1",
-            "-c:a", "aac", "-b:a", "64k", "-ar", "44100", "-ac", "1",
-            "-movflags", "+faststart", "-t", f"{t:.2f}", out]
-    subprocess.run(cmd, check=True, timeout=900)
+    # try the configured size first; if the OS kills ffmpeg (out of memory, SIGKILL) retry smaller
+    attempts = [(OUT_W, OUT_H, FPS), (640, 360, 10), (480, 270, 8)]
+    for n, (ow, oh, fps) in enumerate(attempts):
+        cmd = ["ffmpeg", "-y", "-v", "error", "-filter_threads", "1"]
+        for name in ("bg", "old", "new", "hud"):
+            cmd += ["-loop", "1", "-framerate", str(fps), "-t", f"{t:.2f}", "-i", f"{d}/{name}.png"]
+        cmd += ["-i", mp3, "-filter_complex_threads", "1", "-filter_complex", make_fc(ow, oh),
+                "-map", "[v]", "-map", "4:a", "-af", "apad", "-r", str(fps),
+                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "30", "-threads", "1",
+                "-x264-params", "rc-lookahead=0:ref=1:bframes=0:sync-lookahead=0",
+                "-c:a", "aac", "-b:a", "64k", "-ar", "44100", "-ac", "1",
+                "-movflags", "+faststart", "-t", f"{t:.2f}", out]
+        try:
+            subprocess.run(cmd, check=True, timeout=900)
+            break
+        except subprocess.CalledProcessError as e:
+            if n == len(attempts) - 1 or e.returncode not in (-9, 137):
+                raise
+            say(f"⚠️ الذاكرة خلصت، بعيد المحاولة بجودة أقل ({attempts[n + 1][0]}x{attempts[n + 1][1]})")
     for p in (txt, mp3, *(f"{d}/{n}.png" for n in ("bg", "old", "new", "hud"))):
         if os.path.exists(p):
             os.remove(p)
