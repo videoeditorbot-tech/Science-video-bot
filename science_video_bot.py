@@ -12,7 +12,7 @@ ENV (required): BOT_TOKEN, CONTROL_CHAT_ID, STORAGE_CHAT_ID, OUTPUT_CHAT_ID, GEM
 ENV (optional): BACKUP_CHAT_ID (state backup group; defaults to STORAGE), MAX_MB (20), DEFAULT_MINUTES (10), GEMINI_MODEL, TTS_VOICE, VIDEO_LANG, FONT_PATH (Arabic TTF), CACHE_DIR, OUT_W, OUT_H
 Needs: ffmpeg + ffprobe ; pip install requests pillow edge-tts arabic-reshaper python-bidi
 """
-import os, sys, re, json, math, time, queue, shutil, threading, subprocess, traceback
+import os, sys, re, json, math, time, queue, shutil, threading, subprocess, traceback, random, zlib, zipfile
 import requests
 from PIL import Image, ImageDraw, ImageFont, ImageFilter, features
 
@@ -41,7 +41,752 @@ os.makedirs(CACHE, exist_ok=True)
 W, H = 1280, 720
 FPS = int(os.environ.get("FPS", "12"))                       # internal canvas (layout is designed for this)
 MAX_UPLOAD = int(float(os.environ.get("MAX_MB", "20")) * 1024 * 1024)   # final video is compressed above this
-SHAPES = ("rect", "circle", "triangle", "cylinder", "arrow")
+# ---------------------------------------------------------------- icon library (extra badges)
+EXTRA = {}
+
+
+class Pen:
+    """Small drawing toolkit on the 400x400 badge canvas (white symbol on coloured badge)."""
+
+    def __init__(s, d, c, w):
+        s.d, s.c, s.w = d, c, w
+
+    def L(s, *p, wd=18, col=None):
+        s.d.line(p, fill=col or s.w, width=wd, joint="curve")
+
+    def R(s, *b, r=14, f=None, wd=16, col=None):
+        s.d.rounded_rectangle(b, r, fill=f, outline=col or s.w, width=wd)
+
+    def E(s, *b, f=None, wd=16, col=None):
+        s.d.ellipse(b, fill=f, outline=col or s.w, width=wd)
+
+    def P(s, *p, col=None):
+        s.d.polygon(p, fill=col or s.w)
+
+    def O(s, pts, wd=16, col=None):
+        """closed outline polygon"""
+        pts = list(pts)
+        s.d.line(pts + [pts[0], pts[1]], fill=col or s.w, width=wd, joint="curve")
+
+    def ell(s, cx, cy, rx, ry, deg=0, wd=14, f=None, col=None):
+        a = math.radians(deg)
+        pts = []
+        for i in range(73):
+            t = math.radians(i * 5)
+            x, y = rx * math.cos(t), ry * math.sin(t)
+            pts.append((cx + x * math.cos(a) - y * math.sin(a), cy + x * math.sin(a) + y * math.cos(a)))
+        if f:
+            s.d.polygon(pts, fill=f)
+        else:
+            s.d.line(pts, fill=col or s.w, width=wd, joint="curve")
+
+    def rot(s, cx, cy, pts, deg):
+        a = math.radians(deg)
+        return [(cx + (x - cx) * math.cos(a) - (y - cy) * math.sin(a),
+                 cy + (x - cx) * math.sin(a) + (y - cy) * math.cos(a)) for x, y in pts]
+
+
+def art(name):
+    def deco(fn):
+        EXTRA[name] = fn
+        return fn
+    return deco
+
+
+# ------------------------------------------------------------------ science / space
+@art("atom")
+def _(p):
+    for deg in (0, 60, 120):
+        p.ell(200, 200, 125, 45, deg, wd=14)
+    p.E(172, 172, 228, 228, f=p.w, wd=1)
+
+
+@art("dna")
+def _(p):
+    for y in range(85, 325, 30):
+        o = 62 * math.sin(y / 30)
+        p.L(200 - o, y, 200 + o, y, wd=9)
+    for sgn in (1, -1):
+        p.L(*[(200 + sgn * 62 * math.sin(y / 30), y) for y in range(70, 332, 6)], wd=18)
+
+
+@art("planet")
+def _(p):
+    p.ell(200, 200, 160, 48, -22, wd=30, col=p.c)
+    p.E(125, 125, 275, 275, f=p.w, wd=1)
+    # front half of the ring crosses over the planet
+    a = math.radians(-22)
+    pts = []
+    for i in range(0, 37):
+        t = math.radians(i * 5)
+        x, y = 160 * math.cos(t), 48 * math.sin(t)
+        pts.append((200 + x * math.cos(a) - y * math.sin(a), 200 + x * math.sin(a) + y * math.cos(a)))
+    p.L(*pts, wd=30, col=p.c)
+    p.L(*pts, wd=14)
+
+
+@art("rocket")
+def _(p):
+    p.P((200, 55), (255, 130), (255, 255), (145, 255), (145, 130))
+    p.E(172, 125, 228, 181, f=p.c, wd=1)
+    p.P((145, 205), (95, 290), (145, 262))
+    p.P((255, 205), (305, 290), (255, 262))
+    p.P((172, 280), (228, 280), (200, 345))
+
+
+@art("satellite")
+def _(p):
+    p.d.rectangle([165, 165, 235, 235], fill=p.w)
+    for x0 in (45, 255):
+        p.R(x0, 165, x0 + 100, 235, r=6, wd=10)
+        p.L(x0 + 50, 165, x0 + 50, 235, wd=6)
+    p.L(145, 200, 165, 200, wd=10)
+    p.L(235, 200, 255, 200, wd=10)
+    p.L(200, 165, 200, 110, wd=10)
+    p.E(185, 85, 215, 115, f=p.w, wd=1)
+    p.L(200, 235, 200, 280, wd=10)
+    p.d.arc([160, 250, 240, 330], 20, 160, fill=p.w, width=12)
+
+
+@art("microscope")
+def _(p):
+    p.L(150, 85, 215, 185, wd=44)
+    p.L(215, 185, 232, 212, wd=26)
+    p.d.arc([120, 130, 300, 310], -75, 80, fill=p.w, width=20)
+    p.L(110, 322, 290, 322, wd=26)
+    p.L(150, 262, 235, 262, wd=16)
+
+
+@art("flask")
+def _(p):
+    p.d.polygon([(165, 70), (235, 70), (235, 160), (320, 310), (80, 310), (165, 160)], outline=p.w, width=18)
+    p.d.polygon([(135, 255), (265, 255), (302, 300), (98, 300)], fill=p.w)
+    p.L(150, 70, 250, 70, wd=22)
+
+
+@art("bulb")
+def _(p):
+    p.E(115, 60, 285, 230)
+    p.d.rectangle([160, 238, 240, 262], fill=p.w)
+    p.d.rectangle([170, 272, 230, 292], fill=p.w)
+    p.L(175, 210, 175, 150, 200, 180, 225, 150, 225, 210, wd=12)
+
+
+@art("sun")
+def _(p):
+    for a in range(0, 360, 45):
+        x, y = math.cos(math.radians(a)), math.sin(math.radians(a))
+        p.L(200 + 95 * x, 200 + 95 * y, 200 + 140 * x, 200 + 140 * y, wd=22)
+    p.E(135, 135, 265, 265, f=p.w, wd=1)
+
+
+@art("moon")
+def _(p):
+    p.E(105, 85, 295, 275, f=p.w, wd=1)
+    p.E(155, 60, 330, 235, f=p.c, wd=1, col=p.c)
+    for x, y, r in ((280, 280, 9), (320, 215, 7), (110, 300, 7)):
+        p.E(x - r, y - r, x + r, y + r, f=p.w, wd=1)
+
+
+@art("cloud")
+def _(p):
+    p.E(80, 175, 190, 285, f=p.w, wd=1)
+    p.E(135, 110, 265, 240, f=p.w, wd=1)
+    p.E(215, 150, 325, 260, f=p.w, wd=1)
+    p.R(130, 205, 275, 285, r=2, f=p.w, wd=1)
+
+
+@art("rain")
+def _(p):
+    p.E(80, 105, 180, 205, f=p.w, wd=1)
+    p.E(130, 60, 250, 180, f=p.w, wd=1)
+    p.E(205, 95, 315, 205, f=p.w, wd=1)
+    p.R(125, 135, 270, 205, r=2, f=p.w, wd=1)
+    for x in (120, 185, 250):
+        p.L(x, 240, x - 22, 310, wd=18)
+
+
+@art("snow")
+def _(p):
+    for a in (0, 60, 120):
+        x, y = math.cos(math.radians(a)) * 135, math.sin(math.radians(a)) * 135
+        p.L(200 - x, 200 - y, 200 + x, 200 + y, wd=16)
+    for a in range(0, 360, 60):
+        for r in (70, 105):
+            cx, cy = 200 + r * math.cos(math.radians(a)), 200 + r * math.sin(math.radians(a))
+            for da in (-40, 40):
+                bx, by = cx + 30 * math.cos(math.radians(a + da)), cy + 30 * math.sin(math.radians(a + da))
+                p.L(cx, cy, bx, by, wd=10)
+
+
+@art("leaf")
+def _(p):
+    p.ell(205, 195, 140, 68, -45, f=p.w)
+    p.L(110, 290, 290, 110, wd=10, col=p.c)
+    p.L(150, 250, 150, 200, wd=8, col=p.c)
+    p.L(200, 200, 245, 200, wd=8, col=p.c)
+    p.L(95, 305, 70, 330, wd=14)
+
+
+@art("tree")
+def _(p):
+    p.d.rectangle([180, 250, 220, 335], fill=p.w)
+    p.P((200, 55), (290, 160), (110, 160))
+    p.P((200, 105), (305, 215), (95, 215))
+    p.P((200, 155), (320, 270), (80, 270))
+
+
+@art("brain")
+def _(p):
+    p.E(75, 105, 205, 235, f=p.w, wd=1)
+    p.E(195, 105, 325, 235, f=p.w, wd=1)
+    p.E(110, 85, 220, 195, f=p.w, wd=1)
+    p.E(180, 85, 290, 195, f=p.w, wd=1)
+    p.E(115, 190, 285, 300, f=p.w, wd=1)
+    p.L(200, 95, 200, 290, wd=8, col=p.c)
+    p.L(125, 150, 165, 170, 150, 215, wd=8, col=p.c)
+    p.L(275, 150, 235, 170, 250, 215, wd=8, col=p.c)
+
+
+@art("eye")
+def _(p):
+    top = [(70 + i * 13, 200 - 90 * math.sin(math.pi * i / 20)) for i in range(21)]
+    bot = [(330 - i * 13, 200 + 90 * math.sin(math.pi * i / 20)) for i in range(21)]
+    p.O(top + bot, wd=18)
+    p.E(150, 150, 250, 250, f=p.w, wd=1)
+    p.E(178, 178, 222, 222, f=p.c, wd=1)
+
+
+@art("lungs")
+def _(p):
+    p.L(200, 65, 200, 170, wd=22)
+    p.L(200, 170, 150, 205, wd=16)
+    p.L(200, 170, 250, 205, wd=16)
+    p.ell(135, 245, 52, 90, 12, f=p.w)
+    p.ell(265, 245, 52, 90, -12, f=p.w)
+
+
+@art("bone")
+def _(p):
+    p.L(120, 280, 280, 120, wd=44)
+    for cx, cy in ((95, 255), (145, 305), (255, 95), (305, 145)):
+        p.E(cx - 32, cy - 32, cx + 32, cy + 32, f=p.w, wd=1)
+
+
+@art("cell")
+def _(p):
+    p.E(75, 85, 325, 315, wd=18)
+    p.E(150, 150, 250, 250, f=p.w, wd=1)
+    p.E(178, 178, 205, 205, f=p.c, wd=1)
+    for x, y in ((115, 150), (290, 135), (130, 270), (280, 275), (215, 110)):
+        p.E(x - 12, y - 12, x + 12, y + 12, f=p.w, wd=1)
+
+
+@art("virus")
+def _(p):
+    for a in range(0, 360, 36):
+        x, y = math.cos(math.radians(a)), math.sin(math.radians(a))
+        p.L(200 + 80 * x, 200 + 80 * y, 200 + 130 * x, 200 + 130 * y, wd=12)
+        p.E(200 + 140 * x - 16, 200 + 140 * y - 16, 200 + 140 * x + 16, 200 + 140 * y + 16, f=p.w, wd=1)
+    p.E(115, 115, 285, 285, f=p.w, wd=1)
+    for x, y in ((170, 170), (235, 190), (195, 240)):
+        p.E(x - 14, y - 14, x + 14, y + 14, f=p.c, wd=1)
+
+
+@art("pill")
+def _(p):
+    p.L(125, 275, 275, 125, wd=100)
+    p.E(75, 225, 175, 325, f=p.w, wd=1)
+    p.E(225, 75, 325, 175, f=p.w, wd=1)
+    p.L(165, 235, 235, 165, wd=14, col=p.c)
+    p.L(197, 267, 267, 197, wd=14, col=p.c)
+
+
+@art("syringe")
+def _(p):
+    cx, cy = 205, 195
+    barrel = p.rot(cx, cy, [(cx - 85, cy - 28), (cx + 85, cy - 28), (cx + 85, cy + 28), (cx - 85, cy + 28)], -45)
+    p.O(barrel, wd=16)
+    liquid = p.rot(cx, cy, [(cx - 75, cy - 14), (cx + 5, cy - 14), (cx + 5, cy + 14), (cx - 75, cy + 14)], -45)
+    p.P(*liquid)
+    for k in (-20, 20, 60):
+        a = p.rot(cx, cy, [(cx + k, cy - 28), (cx + k, cy - 8)], -45)
+        p.L(*a, wd=8)
+    p.L(*p.rot(cx, cy, [(cx - 85, cy), (cx - 140, cy)], -45), wd=9)
+    p.L(*p.rot(cx, cy, [(cx + 85, cy), (cx + 120, cy)], -45), wd=14)
+    p.L(*p.rot(cx, cy, [(cx + 120, cy - 40), (cx + 120, cy + 40)], -45), wd=18)
+
+
+@art("thermometer")
+def _(p):
+    p.R(170, 60, 230, 250, r=30)
+    p.E(145, 225, 255, 335, f=p.w, wd=1)
+    p.d.rectangle([188, 130, 212, 260], fill=p.c)
+    p.E(173, 250, 227, 310, f=p.c, wd=1)
+    for y in (100, 140, 180):
+        p.L(250, y, 290, y, wd=10)
+
+
+@art("pulse")
+def _(p):
+    p.L(55, 210, 125, 210, 150, 150, 190, 290, 230, 100, 265, 230, 285, 210, 345, 210, wd=18)
+
+
+@art("scale")
+def _(p):
+    p.L(200, 80, 200, 320, wd=16)
+    p.L(110, 320, 290, 320, wd=22)
+    p.L(85, 130, 315, 130, wd=16)
+    for x in (85, 315):
+        p.L(x, 130, x - 40, 230, wd=8)
+        p.L(x, 130, x + 40, 230, wd=8)
+        p.d.pieslice([x - 60, 170, x + 60, 290], 0, 180, fill=p.w)
+    p.E(185, 65, 215, 95, f=p.w, wd=1)
+
+
+@art("clock")
+def _(p):
+    p.E(75, 75, 325, 325, wd=20)
+    p.L(200, 200, 200, 120, wd=16)
+    p.L(200, 200, 260, 235, wd=16)
+    p.E(188, 188, 212, 212, f=p.w, wd=1)
+    for a in range(0, 360, 90):
+        x, y = math.cos(math.radians(a)), math.sin(math.radians(a))
+        p.L(200 + 105 * x, 200 + 105 * y, 200 + 125 * x, 200 + 125 * y, wd=10)
+
+
+@art("hourglass")
+def _(p):
+    p.L(100, 70, 300, 70, wd=22)
+    p.L(100, 330, 300, 330, wd=22)
+    p.O([(115, 80), (285, 80), (205, 200), (285, 320), (115, 320), (195, 200)], wd=16)
+    p.P((160, 305), (240, 305), (200, 255))
+    p.P((190, 150), (210, 150), (200, 200))
+
+
+@art("book")
+def _(p):
+    p.O([(200, 110), (75, 90), (75, 300), (200, 320)], wd=16)
+    p.O([(200, 110), (325, 90), (325, 300), (200, 320)], wd=16)
+    for y in (150, 195, 240):
+        p.L(110, y, 175, y + 8, wd=8)
+        p.L(225, y + 8, 290, y, wd=8)
+
+
+@art("globe")
+def _(p):
+    p.E(75, 75, 325, 325, wd=16)
+    p.ell(200, 200, 70, 125, 0, wd=12)
+    p.L(75, 200, 325, 200, wd=12)
+    p.L(95, 140, 305, 140, wd=10)
+    p.L(95, 260, 305, 260, wd=10)
+    p.L(200, 75, 200, 325, wd=10)
+
+
+@art("mountain")
+def _(p):
+    p.P((60, 310), (160, 120), (230, 235), (270, 170), (345, 310))
+    p.P((160, 120), (130, 175), (150, 165), (165, 185), (185, 165), (195, 175), col=(255, 255, 255, 255))
+    p.E(255, 70, 305, 120, f=p.w, wd=1)
+
+
+@art("star")
+def _(p):
+    pts = []
+    for i in range(10):
+        r = 135 if i % 2 == 0 else 58
+        a = math.radians(-90 + i * 36)
+        pts.append((200 + r * math.cos(a), 205 + r * math.sin(a)))
+    p.P(*pts)
+
+
+@art("telescope")
+def _(p):
+    p.L(95, 215, 275, 130, wd=60)
+    p.L(95, 215, 120, 202, wd=82)
+    p.L(275, 130, 320, 108, wd=38)
+    p.L(200, 215, 150, 335, wd=14)
+    p.L(200, 215, 250, 335, wd=14)
+    p.L(200, 215, 200, 335, wd=10)
+
+
+@art("prism")
+def _(p):
+    p.O([(200, 95), (290, 255), (110, 255)], wd=16)
+    p.L(55, 190, 150, 200, wd=12)
+    for i, y in enumerate((165, 205, 245, 285)):
+        p.L(245, 215 + i * 6 - 12, 345, y, wd=10)
+
+
+@art("radar")
+def _(p):
+    p.E(75, 75, 325, 325, wd=14)
+    p.E(125, 125, 275, 275, wd=10)
+    p.L(200, 200, 280, 120, wd=14)
+    p.d.pieslice([75, 75, 325, 325], -75, -15, fill=tuple((a + 255) // 2 for a in p.c[:3]) + (255,))
+    p.E(190, 190, 210, 210, f=p.w, wd=1)
+    p.E(245, 235, 265, 255, f=p.w, wd=1)
+
+
+# ------------------------------------------------------------------ energy / mechanics
+@art("windturbine")
+def _(p):
+    p.P((190, 215), (210, 215), (222, 335), (178, 335))
+    for a in (-90, 30, 150):
+        pts = p.rot(200, 190, [(200, 190), (190, 120), (200, 50), (210, 120)], a + 90)
+        p.P(*pts)
+    p.E(184, 174, 216, 206, f=p.w, wd=1)
+
+
+@art("solar")
+def _(p):
+    panel = [(95, 330), (305, 330), (345, 210), (135, 210)]
+    p.P(*panel)
+    for t in (0.33, 0.66):
+        p.L(95 + 210 * t, 330, 135 + 210 * t, 210, wd=8, col=p.c)
+    p.L(115, 270, 325, 270, wd=8, col=p.c)
+    p.E(150, 65, 230, 145, f=p.w, wd=1)
+    for a in range(180, 360, 40):
+        x, y = math.cos(math.radians(a)), math.sin(math.radians(a))
+        p.L(190 + 55 * x, 105 + 55 * y, 190 + 80 * x, 105 + 80 * y, wd=9)
+
+
+@art("spring")
+def _(p):
+    pts = [(200, 55)]
+    for i in range(9):
+        pts.append((130 if i % 2 == 0 else 270, 95 + i * 27))
+    pts.append((200, 345))
+    p.L(*pts, wd=18)
+
+
+@art("lever")
+def _(p):
+    p.P((200, 235), (150, 320), (250, 320))
+    p.L(60, 255, 340, 195, wd=22)
+    p.E(75, 185, 145, 255, f=p.w, wd=1)
+    p.d.rectangle([275, 140, 335, 200], fill=p.w)
+
+
+@art("pulley")
+def _(p):
+    p.L(105, 70, 295, 70, wd=16)
+    p.L(200, 70, 200, 110, wd=12)
+    p.E(130, 110, 270, 250, wd=16)
+    p.E(188, 168, 212, 192, f=p.w, wd=1)
+    p.L(135, 180, 135, 300, wd=10)
+    p.L(265, 180, 265, 250, wd=10)
+    p.d.rectangle([225, 250, 305, 320], fill=p.w)
+    p.d.rectangle([105, 300, 165, 340], fill=p.w)
+
+
+@art("wheel")
+def _(p):
+    p.E(70, 70, 330, 330, wd=34)
+    for a in range(0, 180, 45):
+        x, y = math.cos(math.radians(a)) * 130, math.sin(math.radians(a)) * 130
+        p.L(200 - x, 200 - y, 200 + x, 200 + y, wd=12)
+    p.E(170, 170, 230, 230, f=p.w, wd=1)
+    p.E(188, 188, 212, 212, f=p.c, wd=1)
+
+
+@art("wrench")
+def _(p):
+    p.L(130, 270, 260, 140, wd=44)
+    p.E(215, 70, 335, 190, f=p.w, wd=1)
+    p.d.polygon([(275, 130), (335, 70), (345, 120)], fill=p.c)
+    p.d.polygon([(275, 130), (335, 70), (290, 62)], fill=p.c)
+    p.E(70, 255, 150, 335, f=p.w, wd=1)
+    p.E(95, 280, 125, 310, f=p.c, wd=1)
+
+
+@art("faucet")
+def _(p):
+    p.L(90, 140, 250, 140, 250, 220, wd=44)
+    p.L(150, 140, 150, 90, wd=16)
+    p.L(115, 90, 185, 90, wd=20)
+    p.P((250, 250), (275, 290), (250, 330), (225, 290))
+    p.d.pieslice([225, 262, 275, 330], 0, 360, fill=p.w)
+
+
+@art("fuel")
+def _(p):
+    p.R(95, 75, 255, 330, r=16)
+    p.R(125, 105, 225, 180, r=6, wd=10)
+    p.L(255, 130, 305, 130, 305, 235, wd=14)
+    p.L(305, 235, 330, 260, wd=14)
+    p.L(70, 330, 280, 330, wd=18)
+
+
+# ------------------------------------------------------------------ transport / buildings
+@art("bridge")
+def _(p):
+    p.L(55, 215, 345, 215, wd=20)
+    p.L(110, 215, 110, 95, wd=18)
+    p.L(290, 215, 290, 95, wd=18)
+    p.d.arc([105, 70, 295, 340], 200, 340, fill=p.w, width=12)
+    for x in (150, 200, 250):
+        p.L(x, 215, x, 140 + abs(x - 200) * 0.5, wd=8)
+    p.L(55, 250, 345, 250, wd=10)
+    p.L(110, 250, 110, 320, wd=14)
+    p.L(290, 250, 290, 320, wd=14)
+
+
+@art("building")
+def _(p):
+    p.R(105, 65, 295, 335, r=10)
+    for y in (105, 160, 215, 270):
+        for x in (140, 195, 250):
+            p.d.rectangle([x - 12, y, x + 12, y + 28], fill=p.w)
+    p.d.rectangle([185, 300, 215, 335], fill=p.c)
+
+
+@art("factory")
+def _(p):
+    p.P((65, 335), (65, 200), (145, 250), (145, 200), (225, 250), (225, 150), (335, 150), (335, 335))
+    p.d.rectangle([255, 70, 295, 155], fill=p.w)
+    for x in (110, 190, 270):
+        p.d.rectangle([x - 15, 280, x + 15, 315], fill=p.c)
+    p.E(240, 40, 300, 80, f=p.w, wd=1)
+
+
+@art("car")
+def _(p):
+    p.P((60, 250), (60, 205), (115, 190), (150, 135), (260, 135), (305, 190), (345, 205), (345, 250))
+    p.P((165, 150), (245, 150), (280, 190), (130, 190), col=p.c)
+    for x in (130, 275):
+        p.E(x - 40, 215, x + 40, 295, f=p.w, wd=1)
+        p.E(x - 15, 240, x + 15, 270, f=p.c, wd=1)
+
+
+@art("plane")
+def _(p):
+    p.L(60, 200, 340, 200, wd=34)
+    p.P((340, 200), (300, 180), (300, 220))
+    p.P((190, 195), (235, 195), (145, 65), (110, 65))
+    p.P((190, 205), (235, 205), (145, 335), (110, 335))
+    p.P((75, 195), (110, 195), (80, 140), (60, 140))
+    p.P((75, 205), (110, 205), (80, 260), (60, 260))
+
+
+@art("ship")
+def _(p):
+    p.P((60, 255), (340, 255), (295, 325), (105, 325))
+    p.L(200, 255, 200, 70, wd=12)
+    p.P((210, 80), (210, 235), (310, 235))
+    p.P((190, 110), (190, 235), (120, 235))
+    p.L(60, 345, 340, 345, wd=10)
+
+
+@art("train")
+def _(p):
+    p.R(95, 65, 305, 285, r=40)
+    p.R(125, 105, 275, 185, r=12, wd=10)
+    p.E(135, 215, 165, 245, f=p.w, wd=1)
+    p.E(235, 215, 265, 245, f=p.w, wd=1)
+    p.L(135, 310, 110, 345, wd=12)
+    p.L(265, 310, 290, 345, wd=12)
+    p.L(150, 285, 150, 315, wd=8)
+    p.L(250, 285, 250, 315, wd=8)
+
+
+# ------------------------------------------------------------------ electronics / communication
+@art("camera")
+def _(p):
+    p.R(65, 120, 335, 305, r=26)
+    p.P((140, 120), (165, 80), (235, 80), (260, 120))
+    p.E(145, 150, 255, 260, wd=18)
+    p.E(177, 182, 223, 228, f=p.w, wd=1)
+    p.E(290, 145, 312, 167, f=p.w, wd=1)
+
+
+@art("speaker")
+def _(p):
+    p.P((75, 165), (135, 165), (215, 95), (215, 305), (135, 235), (75, 235))
+    for r in (45, 85):
+        p.d.arc([215 - r, 200 - r, 215 + r, 200 + r], -50, 50, fill=p.w, width=16)
+    p.d.arc([215 - 125, 200 - 125, 215 + 125, 200 + 125], -50, 50, fill=p.w, width=16)
+
+
+@art("mic")
+def _(p):
+    p.R(155, 55, 245, 215, r=45)
+    p.d.arc([115, 120, 285, 290], 10, 170, fill=p.w, width=16)
+    p.L(200, 290, 200, 335, wd=16)
+    p.L(150, 340, 250, 340, wd=16)
+
+
+@art("lock")
+def _(p):
+    p.d.arc([135, 55, 265, 215], 180, 360, fill=p.w, width=26)
+    p.L(148, 135, 148, 190, wd=26)
+    p.L(252, 135, 252, 190, wd=26)
+    p.R(95, 180, 305, 335, r=22, f=p.w)
+    p.E(180, 220, 220, 260, f=p.c, wd=1)
+    p.L(200, 245, 200, 295, wd=16, col=p.c)
+
+
+@art("key")
+def _(p):
+    p.E(65, 120, 185, 240, wd=26)
+    p.L(185, 180, 335, 180, wd=26)
+    p.L(285, 180, 285, 240, wd=22)
+    p.L(325, 180, 325, 225, wd=22)
+    p.E(105, 160, 145, 200, f=p.w, wd=1)
+
+
+@art("wifi")
+def _(p):
+    for r in (60, 110, 160):
+        p.d.arc([200 - r, 285 - r, 200 + r, 285 + r], 225, 315, fill=p.w, width=24)
+    p.E(178, 262, 222, 306, f=p.w, wd=1)
+
+
+@art("signal")
+def _(p):
+    for i in range(5):
+        h = 55 + i * 50
+        p.R(80 + i * 52, 330 - h, 80 + i * 52 + 36, 330, r=6, f=p.w, wd=1)
+
+
+@art("server")
+def _(p):
+    for y in (70, 150, 230):
+        p.R(85, y, 315, y + 70, r=14, wd=14)
+        p.E(115, y + 25, 135, y + 45, f=p.w, wd=1)
+        p.L(175, y + 35, 280, y + 35, wd=10)
+    p.L(200, 300, 200, 335, wd=10)
+
+
+@art("database")
+def _(p):
+    p.d.rectangle([95, 105, 305, 285], outline=None, fill=p.w)
+    p.d.rectangle([113, 105, 287, 285], fill=p.c)
+    for y in (105, 170, 235):
+        p.ell(200, y, 105, 32, 0, f=p.c)
+        p.ell(200, y, 105, 32, 0, wd=14)
+    p.L(95, 105, 95, 285, wd=16)
+    p.L(305, 105, 305, 285, wd=16)
+    p.ell(200, 285, 105, 32, 0, wd=14)
+    p.d.rectangle([108, 105, 292, 140], fill=p.c)
+    p.ell(200, 105, 105, 32, 0, f=p.w)
+
+
+@art("code")
+def _(p):
+    p.L(150, 110, 70, 200, 150, 290, wd=26)
+    p.L(250, 110, 330, 200, 250, 290, wd=26)
+    p.L(225, 90, 175, 310, wd=22)
+
+
+@art("robot")
+def _(p):
+    p.R(90, 120, 310, 300, r=34)
+    p.E(135, 175, 185, 225, f=p.w, wd=1)
+    p.E(215, 175, 265, 225, f=p.w, wd=1)
+    p.L(150, 262, 250, 262, wd=14)
+    p.L(200, 120, 200, 75, wd=14)
+    p.E(182, 50, 218, 86, f=p.w, wd=1)
+    p.L(90, 190, 62, 190, wd=18)
+    p.L(310, 190, 338, 190, wd=18)
+
+
+@art("mail")
+def _(p):
+    p.R(65, 110, 335, 295, r=22)
+    p.L(75, 125, 200, 225, 325, 125, wd=16)
+
+
+@art("phone")
+def _(p):
+    p.R(125, 55, 275, 345, r=34)
+    p.L(180, 90, 220, 90, wd=10)
+    p.E(185, 300, 215, 330, wd=10)
+    p.d.rectangle([145, 120, 255, 280], fill=p.w)
+
+
+@art("monitor")
+def _(p):
+    p.R(65, 80, 335, 270, r=20)
+    p.L(200, 270, 200, 315, wd=22)
+    p.L(135, 330, 265, 330, wd=22)
+    p.L(105, 235, 160, 185, 200, 215, 260, 150, 300, 175, wd=10)
+
+
+@art("chat")
+def _(p):
+    p.R(65, 80, 335, 270, r=40, f=p.w)
+    p.P((120, 265), (120, 340), (190, 265))
+    for x in (140, 200, 260):
+        p.E(x - 14, 161, x + 14, 189, f=p.c, wd=1)
+
+
+# ------------------------------------------------------------------ data / goals
+@art("graph")
+def _(p):
+    p.L(75, 70, 75, 325, 335, 325, wd=18)
+    p.L(115, 270, 170, 205, 215, 240, 270, 150, 320, 110, wd=20)
+    p.P((335, 95), (335, 145), (285, 110))
+
+
+@art("target")
+def _(p):
+    p.E(70, 70, 330, 330, wd=18)
+    p.E(115, 115, 285, 285, wd=16)
+    p.E(160, 160, 240, 240, f=p.w, wd=1)
+    p.L(200, 200, 320, 80, wd=14)
+    p.P((300, 55), (345, 55), (345, 100))
+    p.P((300, 55), (345, 100), (330, 75))
+
+
+@art("chart_pie")
+def _(p):
+    p.E(70, 80, 320, 330, wd=16)
+    p.d.pieslice([70, 80, 320, 330], -90, 40, fill=p.w)
+    p.d.pieslice([95, 55, 345, 305], -150, -92, fill=p.w)
+
+
+@art("hexagon")
+def _(p):
+    pts = [(200 + 130 * math.cos(math.radians(60 * i - 90)), 200 + 130 * math.sin(math.radians(60 * i - 90))) for i in range(6)]
+    p.O(pts, wd=18)
+    pts2 = [(200 + 60 * math.cos(math.radians(60 * i - 90)), 200 + 60 * math.sin(math.radians(60 * i - 90))) for i in range(6)]
+    p.P(*pts2)
+    for (x1, y1), (x2, y2) in zip(pts, pts2):
+        p.L(x1, y1, x2, y2, wd=8)
+
+
+@art("warning")
+def _(p):
+    p.O([(200, 70), (335, 310), (65, 310)], wd=20)
+    p.L(200, 140, 200, 240, wd=22)
+    p.E(186, 262, 214, 290, f=p.w, wd=1)
+
+
+@art("check")
+def _(p):
+    p.E(70, 70, 330, 330, wd=20)
+    p.L(125, 205, 180, 262, 280, 140, wd=30)
+
+
+@art("arrows")
+def _(p):
+    p.L(85, 150, 290, 150, wd=22)
+    p.P((320, 150), (270, 110), (270, 190))
+    p.L(315, 250, 110, 250, wd=22)
+    p.P((80, 250), (130, 210), (130, 290))
+
+
+@art("balloon")
+def _(p):
+    p.ell(200, 160, 95, 110, 0, f=p.w)
+    p.P((200, 268), (178, 292), (222, 292))
+    p.L(200, 292, 190, 322, 210, 342, wd=8)
+    p.L(150, 100, 165, 75, wd=14, col=p.c)
+
+
+BASE_SHAPES = ("tank", "tower", "pipe", "pump", "compressor", "valve", "filter", "exchanger", "flame", "cold", "gauge", "gear", "bolt", "drop", "chip", "lens", "antenna", "battery", "motor", "fan", "magnet", "wave", "heart", "shield", "grid", "recycle")
+SHAPES = BASE_SHAPES + tuple(k for k in EXTRA if k not in BASE_SHAPES)
 API = f"https://api.telegram.org/bot{TOKEN}"
 STATE_F = os.path.join(CACHE, "state.json")
 
@@ -283,7 +1028,7 @@ def parse_outline(sc, topic):
         chs.append({"title": str(c.get("title") or "-"),
                     "brief": str(c.get("brief") or c.get("title") or ""),
                     "part": {"label": str(p.get("label") or ""),
-                             "shape": shp if shp in SHAPES else "rect",
+                             "shape": shp if shp in SHAPES else "",
                              "color": str(p.get("color") or "#4fc3f7")}})
     if len(chs) < 4:
         raise RuntimeError("Outline too short / invalid")
@@ -293,7 +1038,7 @@ def parse_outline(sc, topic):
 
 OUTLINE_JSON = ('{"topic": str (short subject), "title": str, "chapters": [{"title": str (max 6 words), '
                 '"brief": str, "part": {"label": str (max 3 words), '
-                '"shape": "rect|circle|triangle|cylinder|arrow", "color": "#RRGGBB"}}]}')
+                '"shape": "' + "|".join(SHAPES) + '", "color": "#RRGGBB"}}]}')
 
 
 def make_outline(topic, minutes, nch, avoid=()):
@@ -315,6 +1060,7 @@ All text language: {LANG}. Exactly {nch} chapters. Start from the simplest base 
 part per chapter until the whole system is complete. The LAST chapter is a recap of the whole build
 (its part is ignored). Each chapter 'brief' is one sentence: what the new part is, why it is needed,
 and how it connects to the previous parts.
+For each part choose the icon (shape) that best matches its real function, and do not repeat an icon.
 Return ONLY JSON: {OUTLINE_JSON}""")
     return parse_outline(sc, topic)
 
@@ -384,53 +1130,88 @@ def hexa(c, a):
         return (79, 195, 247, a)
 
 
-def layout(n):
-    """Up to 12 parts -> 4 columns (big); up to 24 parts -> 6 columns (smaller)."""
-    if n <= 12:
-        return dict(cols=4, dx=300, dy=210, s=60, fs=24, cy=310)
-    return dict(cols=6, dx=190, dy=150, s=40, fs=20, cy=318)
+PALETTE = ("#4f8fea", "#7cc142", "#e5533d", "#f2a93b", "#9b4dff", "#16b3a6", "#ec4899", "#8d6e63",
+           "#3fb6e8", "#f26b38", "#6c7ae0", "#c0a020")
+CAP_H = 120
 
 
-def pos(i, n):
-    L = layout(n)
-    cols = L["cols"]
-    r, c0 = divmod(i, cols)
-    R = math.ceil(n / cols)
-    c = (cols - 1 - c0) if r % 2 else c0  # snake layout: consecutive parts always stay adjacent
-    k = n if R == 1 else cols             # a single short row is centered; otherwise keep the grid columns
-    return 640 + (c - (k - 1) / 2) * L["dx"], L["cy"] + (r - (R - 1) / 2) * L["dy"]
+def style_parts(parts):
+    """Every part gets its own icon and colour (no repeats until the library runs out)."""
+    used, out = set(), []
+    for i, p in enumerate(parts):
+        k = p.get("shape")
+        if k not in SHAPES or k in used:
+            k = next((x for x in SHAPES if x not in used), SHAPES[i % len(SHAPES)])
+        used.add(k)
+        out.append(dict(p, shape=k, color=PALETTE[i % len(PALETTE)]))
+    return out
 
 
-def shape(d, kind, x, y, col, s=60):
-    ol = (255, 255, 255, col[3])
-    if kind == "circle":
-        d.ellipse([x - s, y - s, x + s, y + s], fill=col, outline=ol, width=4)
-    elif kind == "triangle":
-        d.polygon([(x, y - s), (x + s, y + s * .8), (x - s, y + s * .8)], fill=col, outline=ol)
-    elif kind == "cylinder":
-        d.rectangle([x - s * .8, y - s * .7, x + s * .8, y + s * .7], fill=col)
-        d.ellipse([x - s * .8, y - s, x + s * .8, y - s * .4], fill=col, outline=ol, width=3)
-        d.ellipse([x - s * .8, y + s * .4, x + s * .8, y + s], fill=col, outline=ol, width=3)
-    elif kind == "arrow":
-        d.polygon([(x - s, y - s * .3), (x + s * .2, y - s * .3), (x + s * .2, y - s * .7), (x + s, y),
-                   (x + s * .2, y + s * .7), (x + s * .2, y + s * .3), (x - s, y + s * .3)],
-                  fill=col, outline=ol)
-    else:
-        d.rounded_rectangle([x - s, y - s * .75, x + s, y + s * .75], 14, fill=col, outline=ol, width=4)
+def icon(kind, col, size):
+    """Coloured badge with a white symbol, drawn big then downscaled (smooth edges)."""
+    S = 400
+    im = Image.new("RGBA", (S, S), (0, 0, 0, 0))
+    d = ImageDraw.Draw(im)
+    c = hexa(col, 255)
+    w = (255, 255, 255, 255)
+    d.ellipse([8, 8, S - 8, S - 8], fill=c, outline=w, width=10)
 
+    def L(*p, wd=18): d.line(p, fill=w, width=wd, joint="curve")
+    def R(*b, r=14, f=None): d.rounded_rectangle(b, r, fill=f, outline=w, width=16)
+    def E(*b, f=None): d.ellipse(b, fill=f, outline=w, width=16)
+    def P(*p): d.polygon(p, fill=w)
 
-def link(d, a, b, col, n):
-    """Connector between two parts, trimmed so it never crosses shapes or labels."""
-    L = layout(n)
-    s = L["s"]
-    dx, dy = b[0] - a[0], b[1] - a[1]
-    ln = math.hypot(dx, dy) or 1
-    ux, uy = dx / ln, dy / ln
-    ta = (s + 10 + L["fs"] + 8) if (dy > 0 and abs(dy) > abs(dx)) else s + 12  # leave room for the label
-    tb = s + 10 if (dy > 0 and abs(dy) > abs(dx)) else s + 12
-    if ln - ta - tb < 8:
-        return
-    d.line([(a[0] + ux * ta, a[1] + uy * ta), (b[0] - ux * tb, b[1] - uy * tb)], fill=col, width=6)
+    if kind in EXTRA:
+        EXTRA[kind](Pen(d, c, w))
+    elif kind == "tank": R(115, 100, 285, 310, r=45); d.rectangle([132, 210, 268, 290], fill=w)
+    elif kind == "tower":
+        R(145, 70, 255, 330, r=50)
+        for y in (145, 200, 255): L(145, y, 255, y)
+    elif kind == "pipe": L(80, 150, 230, 150, 230, 310, wd=55); P((60, 115), (100, 115), (100, 185), (60, 185))
+    elif kind == "pump": E(100, 110, 290, 300); P((165, 155), (165, 255), (250, 205)); L(195, 110, 320, 110, wd=30)
+    elif kind == "compressor": d.polygon([(95, 90), (305, 145), (305, 255), (95, 310)], outline=w, width=18); L(150, 200, 250, 200)
+    elif kind == "valve": P((80, 150), (200, 220), (80, 290)); P((320, 150), (200, 220), (320, 290)); L(200, 220, 200, 110); L(145, 110, 255, 110)
+    elif kind == "filter": d.polygon([(85, 100), (315, 100), (225, 210), (225, 310), (175, 280), (175, 210)], outline=w, width=18)
+    elif kind == "exchanger": E(85, 85, 315, 315); L(60, 200, 130, 200, 165, 140, 235, 260, 270, 200, 340, 200)
+    elif kind == "flame": P((200, 70), (270, 180), (285, 260), (245, 320), (155, 320), (115, 260), (135, 175), (170, 210))
+    elif kind == "cold":
+        for a in range(0, 180, 60):
+            x, y = math.cos(math.radians(a)) * 125, math.sin(math.radians(a)) * 125
+            L(200 - x, 200 - y, 200 + x, 200 + y, wd=24)
+        E(170, 170, 230, 230, f=w)
+    elif kind == "gauge": d.arc([80, 100, 320, 340], 180, 360, fill=w, width=26); L(200, 220, 270, 150); E(175, 195, 225, 245, f=w); L(100, 260, 300, 260)
+    elif kind == "gear":
+        for a in range(0, 360, 45):
+            x, y = math.cos(math.radians(a)), math.sin(math.radians(a))
+            L(200 + 80 * x, 200 + 80 * y, 200 + 135 * x, 200 + 135 * y, wd=42)
+        d.ellipse([105, 105, 295, 295], fill=w); d.ellipse([165, 165, 235, 235], fill=c)
+    elif kind == "bolt": P((225, 55), (110, 225), (190, 225), (165, 345), (295, 165), (210, 165))
+    elif kind == "drop": P((200, 60), (290, 225), (110, 225)); d.ellipse([105, 150, 295, 340], fill=w)
+    elif kind == "chip":
+        R(125, 125, 275, 275)
+        for v in (160, 200, 240): L(v, 70, v, 125); L(v, 275, v, 330); L(70, v, 125, v); L(275, v, 330, v)
+    elif kind == "lens": E(85, 85, 260, 260); L(240, 240, 320, 320, wd=36)
+    elif kind == "antenna":
+        L(200, 180, 150, 330); L(200, 180, 250, 330); E(180, 140, 220, 180, f=w)
+        for r in (65, 110): d.arc([200 - r, 160 - r, 200 + r, 160 + r], 200, 340, fill=w, width=18)
+    elif kind == "battery": R(90, 140, 290, 260); d.rectangle([290, 175, 320, 225], fill=w); d.rectangle([120, 170, 205, 230], fill=w)
+    elif kind == "motor": R(90, 135, 265, 275); L(265, 205, 340, 205, wd=30); L(120, 320, 235, 320); L(145, 135, 145, 90, 215, 90, 215, 135)
+    elif kind == "fan":
+        for a in (0, 120, 240): d.pieslice([80, 80, 320, 320], a, a + 60, fill=w)
+        d.ellipse([170, 170, 230, 230], fill=c, outline=w, width=12)
+    elif kind == "magnet": d.arc([100, 100, 300, 300], 0, 180, fill=w, width=60); L(130, 200, 130, 90, wd=60); L(270, 200, 270, 90, wd=60)
+    elif kind == "wave":
+        for off in (-65, 0, 65): L(*[(x, 200 + off + 28 * math.sin(x / 25)) for x in range(80, 321, 8)])
+    elif kind == "heart": d.ellipse([85, 105, 210, 230], fill=w); d.ellipse([190, 105, 315, 230], fill=w); P((95, 200), (305, 200), (200, 320))
+    elif kind == "shield": d.polygon([(200, 65), (310, 110), (290, 240), (200, 335), (110, 240), (90, 110)], outline=w, width=18); L(150, 195, 190, 240, 260, 150)
+    elif kind == "grid":
+        for v in (100, 167, 233, 300): L(v, 100, v, 300); L(100, v, 300, v)
+    else:  # recycle
+        d.arc([95, 95, 305, 305], 20, 160, fill=w, width=30); d.arc([95, 95, 305, 305], 200, 340, fill=w, width=30)
+        P((60, 215), (150, 215), (105, 160)); P((340, 185), (250, 185), (295, 240))
+    out = im.resize((size, size), Image.LANCZOS)
+    im.close()
+    return out
 
 
 def center_text(d, x, y, text, size, fill, maxw=W - 100):
@@ -444,55 +1225,546 @@ def center_text(d, x, y, text, size, fill, maxw=W - 100):
     d.text((x - w / 2, y), t, font=f, fill=fill, **TXT_KW)
 
 
-def render(parts, idx, title, ctitle, step, total, d):
-    """Writes bg.png (far layer), old.png (dimmed built parts), new.png (highlighted new part), hud.png (static)."""
-    n = len(parts)
-    L = layout(n)
-    vis = n if idx is None else idx + 1
+def paste(img, p, x, y, size, alpha=255):
+    ic = icon(p["shape"], p["color"], size)
+    if alpha < 255:
+        ic.putalpha(ic.getchannel("A").point(lambda a: a * alpha // 255))
+    img.alpha_composite(ic, (int(x - size / 2), int(y - size / 2)))
+    ic.close()
+
+
+def base_hud(title, ctitle, step, total):
+    im = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    h = ImageDraw.Draw(im)
+    center_text(h, W / 2, 10, title, 30, (180, 220, 255, 255))
+    h.rounded_rectangle([240, 62, 1040, 72], 5, fill=(255, 255, 255, 40))
+    h.rounded_rectangle([1040 - 800 * step / total, 62, 1040, 72], 5, fill=(255, 196, 60, 255))  # fills right to left
+    center_text(h, W / 2, 84, ctitle, 38, (255, 255, 255, 255))
+    return im
+
+
+# ---------------------------------------------------------------- backgrounds (a different pattern per chapter)
+BG_STYLES = ("dots", "hex", "circuit", "stars", "bubbles", "rays", "blueprint", "waves")
+BG_FORCE = os.environ.get("BG_STYLE", "auto").lower()   # auto = rotate by chapter, or force one style
+
+
+def pick_bg_style(idx):
+    if BG_FORCE in BG_STYLES:
+        return BG_FORCE
+    return "stars" if idx is None else BG_STYLES[idx % len(BG_STYLES)]
+
+
+def bg_pattern(bg, style, rnd, ink):
+    g = ImageDraw.Draw(bg)
+    dim = tuple(int(a * .6 + b * .4) for a, b in zip(ink, (7, 12, 34)))
+    if style == "hex":
+        r = 48
+        for col in range(-1, int(W / (1.5 * r)) + 2):
+            for row in range(-1, int(H / (r * 1.732)) + 2):
+                cx, cy = col * 1.5 * r, row * r * 1.732 + (r * .866 if col % 2 else 0)
+                g.polygon([(cx + r * math.cos(math.radians(60 * k)), cy + r * math.sin(math.radians(60 * k)))
+                           for k in range(6)], outline=dim)
+    elif style == "circuit":
+        for _ in range(30):
+            x, y, horiz = rnd.randrange(0, W, 40), rnd.randrange(0, H, 40), rnd.random() < .5
+            for _s in range(rnd.randint(2, 4)):
+                ln = rnd.randrange(60, 260, 40) * rnd.choice((-1, 1))
+                nx, ny = (x + ln, y) if horiz else (x, y + ln)
+                nx, ny = max(0, min(W, nx)), max(0, min(H, ny))
+                g.line([(x, y), (nx, ny)], fill=dim, width=3)
+                g.ellipse([x - 4, y - 4, x + 4, y + 4], fill=ink)
+                x, y, horiz = nx, ny, not horiz
+            g.ellipse([x - 8, y - 8, x + 8, y + 8], outline=ink, width=3)
+    elif style == "stars":
+        for _ in range(170):
+            x, y, b, r = rnd.randrange(W), rnd.randrange(H), rnd.randint(70, 170), rnd.choice((1, 1, 1, 2))
+            g.ellipse([x - r, y - r, x + r, y + r], fill=(b, b + 10, min(255, b + 40)))
+        for _ in range(14):
+            x, y = rnd.randrange(W), rnd.randrange(H)
+            g.line([(x - 8, y), (x + 8, y)], fill=(190, 205, 240), width=2)
+            g.line([(x, y - 8), (x, y + 8)], fill=(190, 205, 240), width=2)
+    elif style in ("bubbles", "rays"):
+        ov = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        o = ImageDraw.Draw(ov)
+        if style == "bubbles":
+            for _ in range(28):
+                r, x, y = rnd.randint(12, 70), rnd.randrange(W), rnd.randrange(H)
+                o.ellipse([x - r, y - r, x + r, y + r], outline=tuple(ink) + (110,), width=2)
+                o.arc([x - r + 6, y - r + 6, x + r - 6, y + r - 6], 200, 260, fill=(255, 255, 255, 70), width=3)
+        else:
+            ox, oy = W * .5, -80
+            for _ in range(16):
+                a1 = math.radians(rnd.uniform(35, 145))
+                a2 = a1 + math.radians(rnd.uniform(1.5, 5))
+                o.polygon([(ox, oy), (ox + 1600 * math.cos(a1), oy + 1600 * math.sin(a1)),
+                           (ox + 1600 * math.cos(a2), oy + 1600 * math.sin(a2))], fill=tuple(ink) + (45,))
+        bg.paste(ov, (0, 0), ov)
+        ov.close()
+    elif style == "blueprint":
+        for x in range(0, W, 30):
+            g.line([(x, 0), (x, H)], fill=ink if x % 150 == 0 else dim, width=1)
+        for y in range(0, H, 30):
+            g.line([(0, y), (W, y)], fill=ink if y % 150 == 0 else dim, width=1)
+    elif style == "waves":
+        for k in range(9):
+            y0, ph = 40 + k * 85, rnd.uniform(0, 6)
+            g.line([(x, y0 + 16 * math.sin(x / 95 + ph) + 8 * math.sin(x / 31 + ph)) for x in range(0, W + 1, 8)],
+                   fill=dim, width=2)
+    else:  # dots
+        for gx in range(0, W, 60):
+            for gy in range(0, H, 60):
+                g.ellipse([gx - 1, gy - 1, gx + 1, gy + 1], fill=ink)
+
+
+def make_bg(tint, style, seed):
     bg = Image.new("RGB", (W, H))
     g = ImageDraw.Draw(bg)
     for yy in range(H):
-        g.line([(0, yy), (W, yy)], fill=(5 + yy // 40, 10 + yy // 25, 30 + yy // 12))
-    for gx in range(0, W, 60):
-        for gy in range(0, H, 60):
-            g.ellipse([gx - 1, gy - 1, gx + 1, gy + 1], fill=(60, 80, 120))
+        k = yy / H * .22
+        g.line([(0, yy), (W, yy)], fill=tuple(int(a * (1 - k) + b * k) for a, b in zip((7, 12, 34), tint)))
+    ink = tuple(int(a * .8 + b * .2) for a, b in zip((60, 80, 120), tint[:3]))
+    bg_pattern(bg, style, random.Random(seed), ink)
+    return bg
+
+
+def render(parts, idx, title, ctitle, step, total, d):
+    """Writes bg.png plus either the focus view (stage.png, hero.png) or the recap frames (r0.png...)."""
+    parts = style_parts(parts)
+    n = len(parts)
+    tint = hexa(parts[idx]["color"], 255) if idx is not None else (40, 70, 140, 255)
+    bg = make_bg(tint, pick_bg_style(idx), zlib.crc32(f"{title}{idx}".encode()))
     bg.save(f"{d}/bg.png")
     bg.close()
 
-    old = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    new = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    do, dn = ImageDraw.Draw(old), ImageDraw.Draw(new)
-    for i in range(1, vis):
-        is_new = (i == idx)
-        link(dn if is_new else do, pos(i - 1, n), pos(i, n),
-             (200, 220, 255, 230) if is_new else (200, 220, 255, 90), n)
-    for i in range(vis):
-        x, y = pos(i, n)
-        p = parts[i]
-        is_new = (i == idx)
-        full = is_new or idx is None
-        col = hexa(p.get("color"), 255 if full else 110)
-        dd = dn if is_new else do
-        if is_new:
-            gl = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-            ImageDraw.Draw(gl).ellipse([x - L["s"] - 40, y - L["s"] - 40, x + L["s"] + 40, y + L["s"] + 40], fill=hexa(p.get("color"), 150))
-            new.alpha_composite(gl.filter(ImageFilter.GaussianBlur(28)))
-            gl.close()
-        shape(dd, p.get("shape", "rect"), x, y, col, L["s"])
-        center_text(dd, x, y + L["s"] + 10, p.get("label", ""), L["fs"],
-                    (255, 255, 255, 255 if full else 120), maxw=L["dx"] - 20)
-    old.save(f"{d}/old.png")
-    new.save(f"{d}/new.png")
-    old.close()
-    new.close()
+    if idx is None:  # recap: the whole system, parts light up one after another
+        cols = 4 if n <= 12 else 6
+        rows = math.ceil(n / cols)
+        dx, dy = 1180 / cols, 430 / rows
+        size = int(min(110, dy - 34))
+        pts = []
+        for i in range(n):
+            r, c = divmod(i, cols)
+            c = c if r % 2 else cols - 1 - c  # snake, starting from the right
+            pts.append((640 + (c - (cols - 1) / 2) * dx, 145 + r * dy + size / 2))
+        for hl in range(n):
+            im = base_hud(title, ctitle, step, total)
+            dr = ImageDraw.Draw(im)
+            for i in range(1, n):
+                dr.line([pts[i - 1], pts[i]], fill=(200, 220, 255, 230 if i <= hl else 60), width=6)
+            for i, p in enumerate(parts):
+                x, y = pts[i]
+                big = int(size * 1.2) if i == hl else size
+                paste(im, p, x, y, big, 255 if i <= hl else 90)
+                center_text(dr, x, y + size / 2 + 6, p.get("label", ""), 20,
+                            (255, 220, 120, 255) if i == hl else (255, 255, 255, 220), maxw=dx - 12)
+            im.save(f"{d}/r{hl}.png")
+            im.close()
+        return n
 
-    hud = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    h = ImageDraw.Draw(hud)
-    h.rectangle([0, H - 90, W, H], fill=(0, 0, 0, 160))
-    center_text(h, W / 2, H - 70, ctitle, 36, (255, 255, 255, 255))
-    center_text(h, W / 2, 8, title, 28, (180, 220, 255, 255))
-    hud.save(f"{d}/hud.png")
-    hud.close()
+    st_ = base_hud(title, ctitle, step, total)
+    s = ImageDraw.Draw(st_)
+    if idx > 0:  # previous part on the right (Arabic reading order)
+        s.line([(780, 300), (1030, 300)], fill=(200, 220, 255, 90), width=10)
+        paste(st_, parts[idx - 1], 1090, 300, 130, 210)
+        center_text(s, 1090, 375, parts[idx - 1].get("label", ""), 24, (200, 215, 240, 255), maxw=280)
+    if idx < n - 1:  # teaser for the next part
+        s.line([(250, 300), (500, 300)], fill=(200, 220, 255, 40), width=10)
+        s.ellipse([130, 240, 250, 360], outline=(255, 255, 255, 90), width=4)
+        center_text(s, 190, 265, "؟", 54, (255, 255, 255, 150))
+    gap = min(96, 1180 / n)  # strip: everything built so far
+    for i in range(idx + 1):
+        x = 640 + ((n - 1) / 2 - i) * gap
+        paste(st_, parts[i], x, 540, int(gap * (.92 if i == idx else .7)), 255 if i == idx else 170)
+    st_.save(f"{d}/stage.png")
+    st_.close()
+
+    hero = Image.new("RGBA", (520, 390), (0, 0, 0, 0))
+    gl = Image.new("RGBA", (520, 390), (0, 0, 0, 0))
+    ImageDraw.Draw(gl).ellipse([120, 20, 400, 300], fill=hexa(parts[idx]["color"], 190))
+    hero.alpha_composite(gl.filter(ImageFilter.GaussianBlur(35)))
+    gl.close()
+    paste(hero, parts[idx], 260, 160, 240)
+    center_text(ImageDraw.Draw(hero), 260, 305, parts[idx].get("label", ""), 42, (255, 255, 255, 255), maxw=500)
+    hero.save(f"{d}/hero.png")
+    hero.close()
+    dot = Image.new("RGBA", (22, 22), (0, 0, 0, 0))
+    ImageDraw.Draw(dot).ellipse([0, 0, 21, 21], fill=(255, 214, 90, 255))
+    dot.save(f"{d}/dot.png")
+    dot.close()
+    return 0
+
+
+# ---------------------------------------------------------------- captions (synced with the voice)
+def caption_chunks(vtt, narration, total):
+    """[(start, end, text)] of ~7 words, timed from edge-tts subtitles (sentence or word level)."""
+    cues = []
+    if os.path.exists(vtt):
+        with open(vtt, encoding="utf8") as f:
+            for block in re.split(r"\n\s*\n", f.read().replace("\r", "")):
+                m = re.search(r"(\d+):(\d+):(\d+)[.,](\d+) --> (\d+):(\d+):(\d+)[.,](\d+)[^\n]*\n(.+)", block, re.S)
+                if m:
+                    v = [int(x) for x in m.groups()[:8]]
+                    a = v[0] * 3600 + v[1] * 60 + v[2] + v[3] / 1000
+                    b = v[4] * 3600 + v[5] * 60 + v[6] + v[7] / 1000
+                    cues.append((a, b, m.group(9)))
+    if not cues:
+        cues = [(0, total - 0.6, narration)]
+    words = []
+    for a, b, text in cues:
+        ws = text.split()
+        size = sum(len(x) + 1 for x in ws) or 1
+        for x in ws:
+            e = a + (b - a) * (len(x) + 1) / size
+            words.append((a, e, x))
+            a = e
+    out, cur = [], []
+    for i, wd in enumerate(words):
+        cur.append(wd)
+        if len(cur) >= 7 or (len(cur) >= 3 and wd[2][-1] in ".!?؟،؛,") or i == len(words) - 1:
+            out.append((cur[0][0], cur[-1][1], " ".join(c[2] for c in cur)))
+            cur = []
+    return out
+
+
+def concat_list(path, items):
+    """Image slideshow for ffmpeg: one input, very little RAM."""
+    with open(path, "w") as f:
+        for name, sec in items:
+            f.write(f"file '{name}'\nduration {sec:.3f}\n")
+        f.write(f"file '{items[-1][0]}'\n")
+
+
+def render_captions(chunks, total, d):
+    items = []
+    for i, (a, _, text) in enumerate([(0, 0, "")] + chunks):
+        end = chunks[i][0] if i < len(chunks) else total  # stays until the next chunk
+        start = 0 if i == 0 else a
+        im = Image.new("RGBA", (W, CAP_H), (0, 0, 0, 165))
+        if text:
+            center_text(ImageDraw.Draw(im), W / 2, 32, text, 42, (255, 255, 255, 255), maxw=W - 80)
+        im.save(f"{d}/c{i}.png")
+        im.close()
+        items.append((f"c{i}.png", max(end - start, 0.05)))
+    concat_list(f"{d}/cap.txt", items)
+
+
+# ---------------------------------------------------------------- temporary explainer cards
+CARD_Y, CARD_H = 135, 450
+
+
+def make_beats(ch):
+    """Ask Gemini what to SHOW while each idea of the narration is being said."""
+    try:
+        res = gemini(f"""Voice-over of one chapter of an explainer video:
+{ch["narration"]}
+Design 4 or 5 short visual cards that appear while it is spoken, each explaining ONE idea of it visually.
+Card text language: {LANG}. Keep every text very short (max 4 words). Use a different kind for each card when possible.
+kind: "flow" (items = 2-4 stages in order), "compare" (items = 2 names, values = 2 numbers),
+"stat" (items = [the number with its unit]; only a number that is in the voice-over),
+"squeeze" (particles get pushed together: compression, collecting), "spread" (particles move apart or heat up),
+"points" (items = 2-3 key points),
+"cycle" (items = 3-5 stages that repeat in a loop, e.g. a refrigeration or water cycle),
+"pie" (items = 2-4 parts of a whole, values = their shares),
+"bars" (items = 3-5 names, values = their numbers),
+"meter" (items = [label such as "85%"], values = [a number 0-100]: efficiency, level, speed),
+"thermo" (items = [label] or [label, short note], values = [level 0-100]: temperature, heat),
+"orbit" (items = [label]: things circling a centre such as electrons or planets),
+"wave" (items = [name] or [slow name, fast name]: sound, light, signals, vibration),
+"layers" (items = 3-4 layers from top to bottom: structure, stack, levels).
+Use numbers only when they make sense for the voice-over.
+"quote" = the first 3 words, copied exactly from the voice-over, where the card should appear.
+Return ONLY JSON: {{"cards": [{{"quote": str, "kind": str, "title": str, "items": [str], "values": [number]}}]}}""", temp=0.6)
+        if isinstance(res, list):
+            res = res[0] if res and "cards" in res[0] else {"cards": res}
+        return [c for c in res["cards"] if isinstance(c, dict)][:5]
+    except Exception:
+        traceback.print_exc()
+        return []
+
+
+# ---------------------------------------------------------------- extra explainer-card kinds
+# Each one returns False when the data is not enough, and the card then falls back to the plain "points" list.
+SEG = [None, (255, 214, 90, 255), (130, 150, 190, 255), (120, 220, 160, 255), (240, 120, 150, 255)]
+INK = (12, 20, 48, 255)
+WHITE = (255, 255, 255, 255)
+
+
+def beat_nums(beat):
+    out = []
+    for x in (beat.get("values") or []):
+        try:
+            out.append(abs(float(x)))
+        except (TypeError, ValueError):
+            pass
+    return out
+
+
+def frac_of(v):
+    return min(v if v <= 1 else (v / 100 if v <= 100 else 1.0), 1.0)
+
+
+def card_cycle(d, items, vals, p, c):
+    n = min(len(items), 5)
+    if n < 3:
+        return False
+    cx, cy, R = W / 2, 262, 105
+    step = 360 / n
+    ang = [-90 + i * step for i in range(n)]
+    pos = [(cx + R * math.cos(math.radians(a)), cy + R * math.sin(math.radians(a))) for a in ang]
+    shown = min(n, int(p * n) + 1)
+    for i in range(n):  # arrows: node i -> node i+1 (the closing arrow appears at the very end)
+        if i + 1 < shown or (i == n - 1 and p > .98):
+            a0, a1 = ang[i] + 20, ang[i] + step - 20
+            d.arc([cx - R, cy - R, cx + R, cy + R], a0, a1, fill=WHITE, width=6)
+            e = math.radians(a1)
+            tx, ty = cx + R * math.cos(e), cy + R * math.sin(e)
+            t, r = (-math.sin(e), math.cos(e)), (math.cos(e), math.sin(e))
+            d.polygon([(tx + t[0] * 14, ty + t[1] * 14),
+                       (tx - t[0] * 4 + r[0] * 11, ty - t[1] * 4 + r[1] * 11),
+                       (tx - t[0] * 4 - r[0] * 11, ty - t[1] * 4 - r[1] * 11)], fill=WHITE)
+    for i in range(shown):
+        x, y = pos[i]
+        d.ellipse([x - 34, y - 34, x + 34, y + 34], fill=c, outline=WHITE, width=4)
+        center_text(d, x, y - 24, str(i + 1), 36, WHITE)
+        t = items[i]
+        w = min(d.textlength(ar(t), font=font(32), **TXT_KW), 330)
+        side = 1 if x >= cx - 5 else -1
+        center_text(d, x + side * (52 + w / 2), y - 20, t, 32, WHITE, maxw=330)
+    return True
+
+
+def card_pie(d, items, vals, p, c):
+    n = min(len(items), len(vals), 4)
+    if n < 2:
+        return False
+    v = vals[:n]
+    tot = sum(v) or 1
+    cx, cy, r = 850, 268, 142
+    box = [cx - r, cy - r, cx + r, cy + r]
+    cum = 0.0
+    for i in range(n):
+        sweep = 360 * v[i] / tot
+        a0, a1 = -90 + cum, -90 + min(cum + sweep, 360 * p)
+        col = c if i == 0 else SEG[i]
+        if a1 > a0 + .1:
+            d.pieslice(box, a0, a1, fill=col, outline=INK, width=4)
+        if p > .9 and sweep > 25:
+            m = math.radians(-90 + cum + sweep / 2)
+            center_text(d, cx + .62 * r * math.cos(m), cy + .62 * r * math.sin(m) - 16,
+                        f"{v[i] / tot * 100:.0f}%", 30, WHITE if i == 0 else INK, maxw=90)
+        cum += sweep
+        y = 150 + i * 66
+        d.rounded_rectangle([560, y, 596, y + 36], 8, fill=col)
+        center_text(d, 360, y - 2, items[i], 34, WHITE, maxw=380)
+    return True
+
+
+def card_bars(d, items, vals, p, c):
+    n = min(len(items), len(vals), 5)
+    if n < 3:
+        return False
+    v = vals[:n]
+    mx = max(v) or 1
+    step = min(200, 900 / n)
+    d.line([(150, 347), (1130, 347)], fill=(255, 255, 255, 90), width=3)
+    for i in range(n):
+        x = W / 2 + ((n - 1) / 2 - i) * step
+        h = max(205 * v[i] / mx * p, 6)
+        d.rounded_rectangle([x - 48, 345 - h, x + 48, 345], 12, fill=SEG[1] if v[i] == mx else c)
+        center_text(d, x, 345 - h - 40, f"{v[i]:g}", 30, WHITE, maxw=150)
+        center_text(d, x, 356, items[i], 30, WHITE, maxw=step - 12)
+    return True
+
+
+def card_meter(d, items, vals, p, c):
+    if not vals:
+        return False
+    fr = frac_of(vals[0])
+    cx, cy, R = W / 2, 335, 175
+    for a0, col in ((180, SEG[3]), (240, SEG[1]), (300, (230, 90, 80, 255))):
+        d.arc([cx - R, cy - R, cx + R, cy + R], a0, a0 + 60, fill=col, width=34)
+    ang = math.radians(180 + 180 * fr * p)
+    d.line([(cx, cy), (cx + 150 * math.cos(ang), cy + 150 * math.sin(ang))], fill=WHITE, width=10)
+    d.ellipse([cx - 18, cy - 18, cx + 18, cy + 18], fill=WHITE)
+    center_text(d, cx, 360, items[0] if items else f"{vals[0]:g}", 44, WHITE, maxw=700)
+    return True
+
+
+def card_thermo(d, items, vals, p, c):
+    if not vals:
+        return False
+    fr = frac_of(vals[0]) * p
+    x = 430
+    d.rounded_rectangle([x - 30, 105, x + 30, 345], 30, fill=WHITE)
+    d.ellipse([x - 55, 290, x + 55, 400], fill=WHITE)
+    d.rounded_rectangle([x - 24, 111, x + 24, 345], 24, fill=INK)
+    d.ellipse([x - 49, 296, x + 49, 394], fill=INK)
+    col = tuple(int(c[k] * (1 - fr) + (235, 80, 60)[k] * fr) for k in range(3)) + (255,)
+    d.ellipse([x - 38, 305, x + 38, 383], fill=col)
+    d.rectangle([x - 13, 335 - 215 * fr, x + 13, 345], fill=col)
+    for k in range(6):
+        y = 335 - 43 * k
+        d.line([(x + 40, y), (x + (70 if k % 2 == 0 else 58), y)], fill=WHITE, width=4)
+    center_text(d, 800, 175, items[0] if items else f"{vals[0]:g}", 70, WHITE, maxw=500)
+    if len(items) > 1:
+        center_text(d, 800, 270, items[1], 34, (200, 215, 240, 255), maxw=500)
+    return True
+
+
+def card_orbit(d, items, vals, p, c):
+    cx, cy = W / 2, 245
+    for k, deg in enumerate((0, 60, 120)):
+        a = math.radians(deg)
+        pts = []
+        for i in range(73):
+            t = math.radians(i * 5)
+            x, y = 160 * math.cos(t), 55 * math.sin(t)
+            pts.append((cx + x * math.cos(a) - y * math.sin(a), cy + x * math.sin(a) + y * math.cos(a)))
+        d.line(pts, fill=(255, 255, 255, 120), width=4, joint="curve")
+        t = p * math.pi * 4 + k * 2.1
+        x, y = 160 * math.cos(t), 55 * math.sin(t)
+        ex, ey = cx + x * math.cos(a) - y * math.sin(a), cy + x * math.sin(a) + y * math.cos(a)
+        d.ellipse([ex - 13, ey - 13, ex + 13, ey + 13], fill=SEG[1], outline=WHITE, width=2)
+    d.ellipse([cx - 28, cy - 28, cx + 28, cy + 28], fill=c, outline=WHITE, width=4)
+    if items:
+        center_text(d, cx, 396, items[0], 30, WHITE, maxw=800)
+    return True
+
+
+def card_wave(d, items, vals, p, c):
+    two = len(items) >= 2
+    rows = ([(items[0], 195, 45, 2, c), (items[1], 335, 45, 6, SEG[1])] if two
+            else [(items[0] if items else "", 270, 85, 3, c)])
+    for label, cy, A, f, col in rows:
+        n = max(2, int(940 * p / 6))
+        d.line([(170 + 6 * i, cy - A * math.sin(2 * math.pi * f * 6 * i / 940)) for i in range(n + 1)],
+               fill=col, width=8, joint="curve")
+        if label:
+            center_text(d, W / 2, cy - A - 42 if two else cy + A + 12, label, 30, WHITE, maxw=800)
+    return True
+
+
+def card_layers(d, items, vals, p, c):
+    n = min(len(items), 4)
+    if n < 3:
+        return False
+    for i in range(n):
+        if p * n < i:
+            break
+        k = min(1.0, (p * n - i) * 2)
+        w_ = 400 + i * (440 / (n - 1))
+        y, shade = 100 + i * 84, 1 - .16 * i
+        col = tuple(int(c[j] * shade + 12 * (1 - shade)) for j in range(3)) + (255,)
+        off = (1 - k) * 120
+        d.rounded_rectangle([W / 2 - w_ / 2 + off, y, W / 2 + w_ / 2 + off, y + 72], 16, fill=col, outline=WHITE, width=3)
+        center_text(d, W / 2 + off, y + 16, items[i], 34, WHITE, maxw=w_ - 40)
+    return True
+
+
+CARD_ART = {"cycle": card_cycle, "pie": card_pie, "bars": card_bars, "meter": card_meter,
+            "thermo": card_thermo, "orbit": card_orbit, "wave": card_wave, "layers": card_layers}
+
+
+def draw_card(beat, p, col):
+    """One frame of a card; p goes 0 -> 1 while the idea builds up."""
+    im = Image.new("RGBA", (W, CARD_H), (0, 0, 0, 0))
+    d = ImageDraw.Draw(im)
+    c, white = hexa(col, 255), (255, 255, 255, 255)
+    d.rounded_rectangle([110, 8, W - 110, CARD_H - 8], 30, fill=(12, 20, 48, 255), outline=c, width=5)
+    center_text(d, W / 2, 26, str(beat.get("title") or ""), 40, (255, 214, 90, 255), maxw=1000)
+    kind = beat.get("kind")
+    items = [str(x) for x in (beat.get("items") or []) if str(x).strip()][:5]
+    if kind == "flow" and len(items) >= 2:
+        step = 1000 / len(items)
+        for i, t in enumerate(items):
+            if p * len(items) < i:
+                break
+            x = W / 2 + ((len(items) - 1) / 2 - i) * step  # right to left
+            d.ellipse([x - 70, 150, x + 70, 290], fill=c, outline=white, width=5)
+            center_text(d, x, 188, str(i + 1), 54, white)
+            center_text(d, x, 315, t, 34, white, maxw=step - 20)
+            if i:
+                a = x + step - 82
+                d.line([(a, 220), (x + 100, 220)], fill=white, width=8)
+                d.polygon([(x + 80, 220), (x + 108, 204), (x + 108, 236)], fill=white)
+    elif kind == "compare" and len(items) >= 2:
+        try:
+            v = [abs(float(x)) for x in beat["values"][:2]]
+            assert len(v) == 2 and max(v) > 0
+        except Exception:
+            v = [1, 2]
+        for i in range(2):
+            x = 820 - i * 360
+            h = max(230 * v[i] / max(v) * p, 8)
+            d.rounded_rectangle([x - 80, 350 - h, x + 80, 350], 12, fill=c if i else (130, 150, 190, 255))
+            center_text(d, x, 368, items[i], 34, white, maxw=320)
+    elif kind == "stat" and items:
+        center_text(d, W / 2, 140, items[0], int(40 + 90 * p), white, maxw=900)
+        d.arc([W / 2 - 220, 300, W / 2 + 220, 380], 0, int(360 * p), fill=c, width=14)
+    elif kind in ("squeeze", "spread"):
+        q = p if kind == "squeeze" else 1 - p
+        half_w, half_h = 450 - 310 * q, 150 - 60 * q
+        d.rounded_rectangle([W / 2 - half_w, 250 - half_h, W / 2 + half_w, 250 + half_h], 24, outline=white, width=6)
+        for i in range(48):
+            x = W / 2 + ((i % 12) - 5.5) / 6 * (half_w - 14)
+            y = 250 + ((i // 12) - 1.5) / 2 * (half_h - 14) + (8 if i % 2 else -8)
+            d.ellipse([x - 11, y - 11, x + 11, y + 11], fill=c if i % 3 else (255, 214, 90, 255))
+        if items:
+            center_text(d, W / 2, 405, items[0], 30, white, maxw=900)
+    elif kind in CARD_ART and CARD_ART[kind](d, items, beat_nums(beat), p, c):
+        pass
+    else:
+        for i, t in enumerate(items[:3]):
+            if p * len(items[:3]) < i:
+                break
+            y = 120 + i * 100
+            d.rounded_rectangle([240, y, 1040, y + 78], 18, fill=(255, 255, 255, 30))
+            d.ellipse([975, y + 17, 1019, y + 61], fill=c)
+            center_text(d, 610, y + 14, t, 38, white, maxw=680)
+    return im
+
+
+def render_cards(beats, narration, chunks, col, total, d):
+    """Timeline of transparent frames and card frames -> cards.txt"""
+    Image.new("RGBA", (W, CARD_H), (0, 0, 0, 0)).save(f"{d}/k_blank.png")
+    starts = []
+    for j, b in enumerate(beats):
+        even = 2.0 + j * max(total - 3, 1) / len(beats)
+        at = narration.find(str(b.get("quote") or "").strip()) if b.get("quote") else -1
+        if at >= 0:  # time of the quoted words, taken from the voice timing
+            words = len(narration[:at].split())
+            for a, e, text in chunks:
+                n = len(text.split())
+                if words < n:
+                    even = a + (e - a) * words / n
+                    break
+                words -= n
+        starts.append((even, j))
+    starts.sort()
+    items, now, k = [], 0.0, 0
+    for m, (at, j) in enumerate(starts):
+        at = max(at, now + 0.8, 2.0)  # the main view is visible between cards
+        end = min(starts[m + 1][0] - 0.8 if m + 1 < len(starts) else total - 0.8, at + 6)
+        end = max(end, at + 2.5)
+        if at + 2 > total:
+            break
+        items.append(("k_blank.png", at - now))
+        frames = 12
+        for f in range(frames):
+            p = (f + 1) / frames
+            im = draw_card(beats[j], p, col)
+            if f < 4:  # pop-in
+                z = .7 + .075 * (f + 1)
+                small = im.resize((int(W * z), int(CARD_H * z)), Image.BILINEAR)
+                im = Image.new("RGBA", (W, CARD_H), (0, 0, 0, 0))
+                im.paste(small, ((W - small.width) // 2, (CARD_H - small.height) // 2))
+            im.save(f"{d}/k{k}.png")
+            im.close()
+            items.append((f"k{k}.png", end - at - 1.1 if f == frames - 1 else 0.1))
+            k += 1
+        now = end
+    items.append(("k_blank.png", max(total - now, 0.1)))
+    concat_list(f"{d}/cards.txt", items)
 
 
 # ---------------------------------------------------------------- ffmpeg
@@ -501,25 +1773,38 @@ def dur(p):
         ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", p]).decode().strip())
 
 
-def make_fc(ow, oh):
-    """Filter graph that works directly at output size (much less RAM than 1280x720 RGBA layers)."""
+def make_fc(ow, oh, fps, recap):
+    """Filter graph that works directly at output size. Inputs: 0 bg, 1 stage, 2 captions, 3 hero, 4 dot, 5 cards."""
     k = ow / W
     bw, bh = int(ow * 1.1) // 2 * 2, int(oh * 1.1) // 2 * 2
-    return (f"[0:v]scale={bw}:{bh},crop={ow}:{oh}:'{(bw - ow) / 2:.1f}+sin(t*0.5)*{(bw - ow) / 2 * .8:.1f}'"
-            f":'{(bh - oh) / 2:.1f}+cos(t*0.4)*{(bh - oh) / 2 * .8:.1f}'[bg];"
-            f"[1:v]scale={ow}:{oh},format=rgba[old];"
-            f"[2:v]scale={ow}:{oh},format=rgba,fade=t=in:st=0.3:d=1:alpha=1[new];"
-            f"[3:v]scale={ow}:{oh},format=rgba[hud];"
-            f"[bg][old]overlay=x='-sin(t*0.5)*{18 * k:.1f}':y='-cos(t*0.4)*{10 * k:.1f}'[a];"
-            f"[a][new]overlay=x='-sin(t*0.5)*{18 * k:.1f}':y='-cos(t*0.4)*{10 * k:.1f}'[b];"
-            f"[b][hud]overlay=0:0,format=yuv420p[v]")
+    fc = (f"[0:v]scale={bw}:{bh},crop={ow}:{oh}:'{(bw - ow) / 2:.1f}+sin(t*0.5)*{(bw - ow) / 2 * .8:.1f}'"
+          f":'{(bh - oh) / 2:.1f}+cos(t*0.4)*{(bh - oh) / 2 * .8:.1f}'[bg];"
+          f"[1:v]fps={fps},scale={ow}:{oh},format=rgba[stage];"
+          f"[2:v]fps={fps},scale={ow}:-2,format=rgba[cap];"
+          f"[bg][stage]overlay=0:0[a];")
+    last = "a"
+    if not recap:
+        dw = max(int(22 * k), 4)
+        fc += (f"[3:v]scale={int(520 * k)}:-2,format=rgba,fade=t=in:st=0:d=0.6:alpha=1[hero];"
+               f"[4:v]scale={dw}:{dw},format=rgba,split=3[d0][d1][d2];")
+        for j in range(3):  # energy dots flowing from the previous part into the new one
+            fc += (f"[{last}][d{j}]overlay=x='{1020 * k:.1f}-mod(t*{150 * k:.1f}+{j * 80 * k:.1f},{240 * k:.1f})'"
+                   f":y={300 * k - dw / 2:.1f}:enable='gt(t,0.6)'[f{j}];")
+            last = f"f{j}"
+        # the new part slides in from the left, then floats gently
+        fc += (f"[{last}][hero]overlay=x='{380 * k:.1f}-{420 * k:.1f}*pow(max(0,1-t/0.8),3)'"
+               f":y='{140 * k:.1f}+sin(t*2)*{7 * k:.1f}'[h];")
+        # temporary explainer cards on top of the stage
+        fc += f"[5:v]fps={fps},scale={ow}:-2,format=rgba[card];[h][card]overlay=0:{CARD_Y * k:.1f}[m];"
+        last = "m"
+    return fc + f"[{last}][cap]overlay=0:main_h-overlay_h,format=yuv420p[v]"
 
 
-def tts(txt, mp3):
+def tts(txt, mp3, vtt):
     for _ in range(3):
         try:
             subprocess.run([sys.executable, "-m", "edge_tts", "--voice", VOICE, "--file", txt,
-                            "--write-media", mp3], check=True, timeout=300)
+                            "--write-media", mp3, "--write-subtitles", vtt], check=True, timeout=300)
             if os.path.exists(mp3) and os.path.getsize(mp3) > 0:
                 return
         except Exception:
@@ -528,20 +1813,37 @@ def tts(txt, mp3):
 
 
 def make_scene(ch, parts, idx, title, i, total, d, out):
-    txt, mp3 = f"{d}/t.txt", f"{d}/a.mp3"
+    txt, mp3, vtt = f"{d}/t.txt", f"{d}/a.mp3", f"{d}/a.vtt"
     with open(txt, "w", encoding="utf8") as f:
         f.write(ch["narration"])
-    tts(txt, mp3)
+    if os.path.exists(vtt):
+        os.remove(vtt)
+    tts(txt, mp3, vtt)
     t = dur(mp3) + 0.6
-    render(parts, idx, title, ch["title"], i + 1, total, d)
+    nr = render(parts, idx, title, ch["title"], i + 1, total, d)
+    recap = idx is None
+    chunks = caption_chunks(vtt, ch["narration"], t)
+    render_captions(chunks, t, d)
+    if not recap:
+        if not ch.get("beats"):
+            ch["beats"] = make_beats(ch)
+        col = style_parts(parts)[idx]["color"]
+        render_cards(ch["beats"], ch["narration"], chunks, col, t, d)
+    if recap:
+        concat_list(f"{d}/rec.txt", [(f"r{j}.png", t / nr) for j in range(nr)])
     # try the configured size first; if the OS kills ffmpeg (out of memory, SIGKILL) retry smaller
     attempts = [(OUT_W, OUT_H, FPS), (640, 360, 10), (480, 270, 8)]
     for n, (ow, oh, fps) in enumerate(attempts):
-        cmd = ["ffmpeg", "-y", "-v", "error", "-filter_threads", "1"]
-        for name in ("bg", "old", "new", "hud"):
-            cmd += ["-loop", "1", "-framerate", str(fps), "-t", f"{t:.2f}", "-i", f"{d}/{name}.png"]
-        cmd += ["-i", mp3, "-filter_complex_threads", "1", "-filter_complex", make_fc(ow, oh),
-                "-map", "[v]", "-map", "4:a", "-af", "apad", "-r", str(fps),
+        loop = ["-loop", "1", "-framerate", str(fps), "-t", f"{t:.2f}", "-i"]
+        slides = ["-f", "concat", "-safe", "0", "-i"]
+        cmd = ["ffmpeg", "-y", "-v", "error", "-filter_threads", "1", *loop, f"{d}/bg.png"]
+        cmd += [*slides, f"{d}/rec.txt"] if recap else [*loop, f"{d}/stage.png"]
+        cmd += [*slides, f"{d}/cap.txt"]
+        if not recap:
+            cmd += [*loop, f"{d}/hero.png", *loop, f"{d}/dot.png", *slides, f"{d}/cards.txt"]
+        audio = 3 if recap else 6
+        cmd += ["-i", mp3, "-filter_complex_threads", "1", "-filter_complex", make_fc(ow, oh, fps, recap),
+                "-map", "[v]", "-map", f"{audio}:a", "-af", "apad", "-r", str(fps),
                 "-c:v", "libx264", "-preset", "ultrafast", "-crf", "30", "-threads", "1",
                 "-x264-params", "rc-lookahead=0:ref=1:bframes=0:sync-lookahead=0",
                 "-c:a", "aac", "-b:a", "64k", "-ar", "44100", "-ac", "1",
@@ -553,9 +1855,9 @@ def make_scene(ch, parts, idx, title, i, total, d, out):
             if n == len(attempts) - 1 or e.returncode not in (-9, 137):
                 raise
             say(f"⚠️ الذاكرة خلصت، بعيد المحاولة بجودة أقل ({attempts[n + 1][0]}x{attempts[n + 1][1]})")
-    for p in (txt, mp3, *(f"{d}/{n}.png" for n in ("bg", "old", "new", "hud"))):
-        if os.path.exists(p):
-            os.remove(p)
+    for f in os.listdir(d):  # temporary scene files
+        if re.fullmatch(r"(t\.txt|a\.mp3|a\.vtt|cap\.txt|rec\.txt|cards\.txt|(bg|stage|hero|dot|k_blank|[crk]\d+)\.png)", f):
+            os.remove(f"{d}/{f}")
 
 
 def append(acc, scene, d):
@@ -705,8 +2007,9 @@ _pid = [0]
 awaiting = {"pid": None}       # proposal waiting for the user's edit note
 MENU = [[("🎬 عمل فيديو", "mk")],
         [("📊 الحالة", "stat"), ("⏸ إيقاف مؤقت", "pa"), ("▶️ استئناف", "re")],
-        [("⏹ إيقاف الحالي", "st")]]
-CB_CMDS = {"mk": "/make", "stat": "/status", "pa": "/pause", "re": "/resume", "st": "/stop"}
+        [("⏹ إيقاف الحالي", "st")],
+        [("🖼 الرسومات", "ic"), ("📦 حزمة PNG", "pk")]]
+CB_CMDS = {"mk": "/make", "stat": "/status", "pa": "/pause", "re": "/resume", "st": "/stop", "ic": "/icons", "pk": "/pack"}
 
 
 def kb(rows):
@@ -839,7 +2142,7 @@ def on_text(text):
 HELP = ("/menu  قائمة الأزرار (🎬 عمل فيديو)\n"
         "/make [دقائق] [موضوع]  يقترح سيناريو وتوافق/تعدّل/ترفض\n"
         "/batch موضوع1 | 12 موضوع2  (يدخل الطابور مباشرة بدون موافقة)\n/auto عدد [المجال]\n"
-        "/minutes N  (المدة الافتراضية 1-15)\n/pause /resume /stop /status /clear")
+        "/minutes N  (المدة الافتراضية 1-15)\n/icons  صورة بكل الأيقونات | /pack  ZIP بكل الرسومات PNG\n/pause /resume /stop /status /clear")
 
 
 def parse_item(s):
@@ -847,6 +2150,67 @@ def parse_item(s):
     if m and 1 <= int(m.group(1)) <= 15:
         return m.group(2).strip(), int(m.group(1))
     return s.strip(), st.get("minutes", DEFAULT_MIN)
+
+
+# ---- graphics library: preview sheet + downloadable PNG pack
+def icons_sheet(path):
+    names = list(SHAPES)
+    cols, cell, ic = 10, 128, 100
+    rows = math.ceil(len(names) / cols)
+    sheet = Image.new("RGB", (cols * cell, rows * (cell + 8) + 10), (10, 16, 40))
+    sd = ImageDraw.Draw(sheet)
+    try:
+        lf = ImageFont.load_default(size=13)
+    except TypeError:
+        lf = ImageFont.load_default()
+    for i, n in enumerate(names):
+        x, y = (i % cols) * cell, (i // cols) * (cell + 8) + 10
+        im = icon(n, PALETTE[i % len(PALETTE)], ic)
+        sheet.paste(im, (x + (cell - ic) // 2, y), im)
+        im.close()
+        sd.text((x + cell / 2, y + ic + 8), n, font=lf, fill=(220, 230, 255), anchor="mm")
+    sheet.save(path)
+    sheet.close()
+
+
+def send_icons():
+    try:
+        path = os.path.join(CACHE, "icons.png")
+        icons_sheet(path)
+        with open(path, "rb") as f:
+            tg("sendPhoto", files={"photo": f}, chat_id=CONTROL,
+               caption=f"🖼 {len(SHAPES)} أيقونة متاحة للفيديوهات (الاسم تحت كل أيقونة). /pack يبعتهم PNG شفاف.")
+        os.remove(path)
+    except Exception as e:
+        say(f"❌ ما قدرتش أجهز الأيقونات: {str(e)[:200]}")
+
+
+def send_pack():
+    """ZIP: every icon as a transparent 512px PNG + every background style as 1280x720 PNG."""
+    import io
+    path = os.path.join(CACHE, "graphics_pack.zip")
+    try:
+        with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as zf:
+            for i, n in enumerate(SHAPES):
+                im = icon(n, PALETTE[i % len(PALETTE)], 512)
+                buf = io.BytesIO()
+                im.save(buf, "PNG")
+                im.close()
+                zf.writestr(f"icons/{n}.png", buf.getvalue())
+            for s in BG_STYLES:
+                im = make_bg((40, 70, 140, 255), s, 7)
+                buf = io.BytesIO()
+                im.save(buf, "PNG")
+                im.close()
+                zf.writestr(f"backgrounds/{s}.png", buf.getvalue())
+        with open(path, "rb") as f:
+            tg("sendDocument", files={"document": f}, chat_id=CONTROL,
+               caption=f"📦 {len(SHAPES)} أيقونة (PNG شفاف 512px) + {len(BG_STYLES)} خلفية 1280x720")
+    except Exception as e:
+        say(f"❌ ما قدرتش أجهز الحزمة: {str(e)[:200]}")
+    finally:
+        if os.path.exists(path):
+            os.remove(path)
 
 
 def handle(text):
@@ -889,6 +2253,12 @@ def handle(text):
             return say("ما قدرتش أولّد مواضيع، جرّب تاني.")
         enqueue([(t, st.get("minutes", DEFAULT_MIN), None) for t in topics])
         say("➕ مواضيع:\n" + "\n".join(topics))
+    elif cmd == "/icons":
+        say("🖼 بجهّز صورة بكل الأيقونات...")
+        threading.Thread(target=send_icons, daemon=True).start()
+    elif cmd == "/pack":
+        say("📦 بجهّز حزمة الرسومات (PNG شفاف)...")
+        threading.Thread(target=send_pack, daemon=True).start()
     elif cmd == "/pause":
         paused.set(); save(); say("⏸ إيقاف مؤقت (بعد الفصل الحالي).")
     elif cmd == "/resume":
