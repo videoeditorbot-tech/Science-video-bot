@@ -3,3 +3,4 @@ pillow
 edge-tts
 arabic-reshaper
 python-bidi
+google-genai
