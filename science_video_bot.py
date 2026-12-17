@@ -491,7 +491,6 @@ def render(parts, idx, title, ctitle, step, total, d):
     h.rectangle([0, H - 90, W, H], fill=(0, 0, 0, 160))
     center_text(h, W / 2, H - 70, ctitle, 36, (255, 255, 255, 255))
     center_text(h, W / 2, 8, title, 28, (180, 220, 255, 255))
-    h.text((24, H - 30), f"{step}/{total}", font=font(20), fill=(200, 200, 200, 255))
     hud.save(f"{d}/hud.png")
     hud.close()
 
