@@ -14,7 +14,7 @@ Needs: ffmpeg + ffprobe ; pip install requests pillow edge-tts arabic-reshaper p
 """
 import os, sys, re, json, math, time, queue, shutil, threading, subprocess, traceback
 import requests
-from PIL import Image, ImageDraw, ImageFont, ImageFilter
+from PIL import Image, ImageDraw, ImageFont, ImageFilter, features
 
 try:
     import arabic_reshaper
@@ -364,8 +364,16 @@ def font(s):
     return _fc[s]
 
 
+# With libraqm Pillow shapes + orders Arabic itself (do NOT reshape/bidi first, or it comes out reversed).
+# Without raqm we shape + reorder manually (arabic_reshaper + python-bidi).
+HAS_RAQM = features.check("raqm")
+TXT_KW = dict(direction="rtl", language="ar") if HAS_RAQM else {}
+
+
 def ar(t):
-    return get_display(arabic_reshaper.reshape(t)) if arabic_reshaper else t
+    if HAS_RAQM or not arabic_reshaper:
+        return t
+    return get_display(arabic_reshaper.reshape(t))
 
 
 def hexa(c, a):
@@ -429,11 +437,11 @@ def center_text(d, x, y, text, size, fill, maxw=W - 100):
     t = ar(text)
     while True:
         f = font(size)
-        w = d.textlength(t, font=f)
+        w = d.textlength(t, font=f, **TXT_KW)
         if w <= maxw or size <= 12:
             break
         size -= 2
-    d.text((x - w / 2, y), t, font=f, fill=fill)
+    d.text((x - w / 2, y), t, font=f, fill=fill, **TXT_KW)
 
 
 def render(parts, idx, title, ctitle, step, total, d):
@@ -922,8 +930,8 @@ def main():
         warn.append("⚠️ ffmpeg/ffprobe مش موجودين على السيرفر")
     if not os.path.exists(FONT):
         warn.append(f"⚠️ ملف الخط مش موجود ({FONT}) - النص العربي مش هيظهر صح")
-    if arabic_reshaper is None:
-        warn.append("⚠️ ثبّت arabic-reshaper و python-bidi لعرض العربي")
+    if not HAS_RAQM and arabic_reshaper is None:
+        warn.append("⚠️ ثبّت arabic-reshaper و python-bidi لعرض العربي (أو libraqm)")
     if st.get("job"):
         warn.append("🔁 لقيت فيديو ناقص هيكمل تلقائياً من آخر فصل محفوظ.")
     say("🤖 البوت اشتغل.\n" + HELP + ("\n" + "\n".join(warn) if warn else ""))
