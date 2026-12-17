@@ -9,7 +9,7 @@ Pipeline per chapter: Gemini script -> edge-tts -> Pillow layers -> FFmpeg (para
 Sequential queue only. Temp files deleted right after use.
 
 ENV (required): BOT_TOKEN, CONTROL_CHAT_ID, STORAGE_CHAT_ID, OUTPUT_CHAT_ID, GEMINI_API_KEY
-ENV (optional): MAX_MB (20), DEFAULT_MINUTES (10), GEMINI_MODEL, TTS_VOICE, VIDEO_LANG, FONT_PATH (Arabic TTF), CACHE_DIR, OUT_W, OUT_H
+ENV (optional): BACKUP_CHAT_ID (state backup group; defaults to STORAGE), MAX_MB (20), DEFAULT_MINUTES (10), GEMINI_MODEL, TTS_VOICE, VIDEO_LANG, FONT_PATH (Arabic TTF), CACHE_DIR, OUT_W, OUT_H
 Needs: ffmpeg + ffprobe ; pip install requests pillow edge-tts arabic-reshaper python-bidi
 """
 import os, sys, re, json, math, time, queue, shutil, threading, subprocess, traceback
@@ -26,6 +26,7 @@ TOKEN = os.environ["BOT_TOKEN"]
 CONTROL = int(os.environ["CONTROL_CHAT_ID"])
 STORAGE = int(os.environ["STORAGE_CHAT_ID"])
 OUTPUT = int(os.environ["OUTPUT_CHAT_ID"])
+BACKUP = int(os.environ.get("BACKUP_CHAT_ID") or STORAGE)   # state backup group (bot must be admin with pin rights)
 GEMINI_KEY = os.environ["GEMINI_API_KEY"]
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.0-flash")
 VOICE = os.environ.get("TTS_VOICE", "ar-EG-SalmaNeural")
@@ -47,18 +48,21 @@ STATE_F = os.path.join(CACHE, "state.json")
 lock = threading.RLock()
 q = queue.Queue()
 paused, stop, busy = threading.Event(), threading.Event(), threading.Event()
-st = {"pending": [], "paused": False, "done": [], "minutes": DEFAULT_MIN}
+st = {"pending": [], "paused": False, "done": [], "minutes": DEFAULT_MIN, "job": None, "seen": []}
+dirty = threading.Event()
 
 
 # ---------------------------------------------------------------- state
 def save():
     with lock:
         st["paused"] = paused.is_set()
+        st["ts"] = time.time()
         st["done"] = st["done"][-100:]
         tmp = STATE_F + ".tmp"
         with open(tmp, "w", encoding="utf8") as f:
             json.dump(st, f, ensure_ascii=False)
         os.replace(tmp, STATE_F)
+    dirty.set()
 
 
 def load():
@@ -120,6 +124,83 @@ def upload(chat, path, caption=""):
         r = tg("sendVideo", files={"video": f}, chat_id=chat,
                caption=caption[:1000], supports_streaming="true")
     return r["video"]["file_id"]
+
+
+def tg_download(file_id, dest):
+    info = tg("getFile", file_id=file_id)
+    with requests.get(f"https://api.telegram.org/file/bot{TOKEN}/{info['file_path']}",
+                      stream=True, timeout=300) as r:
+        r.raise_for_status()
+        with open(dest, "wb") as f:
+            for chunk in r.iter_content(1 << 16):
+                f.write(chunk)
+
+
+# ---------------------------------------------------------------- backup (state.json pinned in BACKUP group)
+blk = threading.Lock()
+bkp = {"mid": None, "warned": False}
+
+
+def backup_state():
+    """Send state.json to the backup group, pin it, delete the previous copy."""
+    with blk:
+        dirty.clear()
+        try:
+            with open(STATE_F, "rb") as f:
+                r = tg("sendDocument", files={"document": f}, chat_id=BACKUP,
+                       caption="STATE " + time.strftime("%Y-%m-%d %H:%M:%S"))
+            mid = r["message_id"]
+            pinned = True
+            try:
+                tg("pinChatMessage", chat_id=BACKUP, message_id=mid, disable_notification="true")
+            except Exception:
+                pinned = False
+                if not bkp["warned"]:
+                    bkp["warned"] = True
+                    say("⚠️ ما قدرتش أثبّت رسالة الباكأب. خلّي البوت أدمن في جروب الباكأب مع صلاحية تثبيت الرسائل، "
+                        "وإلا الاستكمال بعد الـ restart مش هيشتغل.")
+            old, bkp["mid"] = bkp["mid"], mid
+            if pinned and old and old != mid:
+                try:
+                    tg("deleteMessage", chat_id=BACKUP, message_id=old)
+                except Exception:
+                    pass
+        except Exception as e:
+            print("backup error:", e)
+
+
+def backup_loop():
+    while True:
+        dirty.wait()
+        time.sleep(5)                       # debounce bursts of save()
+        if dirty.is_set():
+            backup_state()
+
+
+def restore_backup():
+    """At startup: if the pinned backup is newer than the local state (or local is gone), use it."""
+    try:
+        pm = tg("getChat", chat_id=BACKUP).get("pinned_message") or {}
+        doc = pm.get("document") or {}
+        if not doc.get("file_id"):
+            return
+        bkp["mid"] = pm.get("message_id")
+        tmp = STATE_F + ".bk"
+        tg_download(doc["file_id"], tmp)
+        remote = json.load(open(tmp, encoding="utf8"))
+        local_ts = 0
+        if os.path.exists(STATE_F):
+            try:
+                local_ts = json.load(open(STATE_F, encoding="utf8")).get("ts", 0)
+            except Exception:
+                pass
+        if remote.get("ts", 0) > local_ts:
+            os.replace(tmp, STATE_F)
+            say("♻️ استرجعت الحالة من جروب الباكأب.")
+        else:
+            os.remove(tmp)
+    except Exception as e:
+        print("restore error:", e)
 
 
 # ---------------------------------------------------------------- gemini
@@ -507,7 +588,30 @@ def fmt(sec):
 
 
 def produce(topic, minutes, outline=None):
-    if outline is None:
+    key = [topic, minutes]
+    job = st.get("job")
+    ids = []
+    resume = bool(job and job.get("key") == key and job.get("outline"))
+    d = os.path.join(CACHE, "job")
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(d)
+    acc = f"{d}/final.mp4"
+    if resume:
+        outline, ids = job["outline"], list(job.get("scenes") or [])
+        say(f"🔁 استكمال: {outline['title']}\n✅ جاهز {len(ids)}/{len(outline['chapters'])} فصل (محفوظين في المخزن)")
+        try:                                   # rebuild the running video from the scenes kept in storage
+            for k, fid in enumerate(ids):
+                sc = f"{d}/r{k}.mp4"
+                tg_download(fid, sc)
+                append(acc, sc, d)
+        except Exception as e:
+            say(f"⚠️ ما قدرتش أسترجع الفصول المحفوظة ({str(e)[:120]}) - هبدأ الفيديو من الأول.")
+            ids = []
+            shutil.rmtree(d, ignore_errors=True)
+            os.makedirs(d)
+            for ch in outline["chapters"]:
+                ch.pop("narration", None)
+    elif outline is None:
         nch = min(25, max(6, round(minutes * 2.2)))   # ~2.2 chapters per minute, max 25 (layout limit)
         say(f"🎬 بدأ إنتاج: {topic}\n⏱ المدة المستهدفة ~{minutes} دقيقة ({nch} فصل)")
         outline = make_outline(topic, minutes, nch)
@@ -518,23 +622,29 @@ def produce(topic, minutes, outline=None):
     topic = outline.get("topic") or topic
     words = round(minutes * 140 / len(chs))           # ~140 spoken words per minute
     parts = [c["part"] for c in chs[:-1]]  # last chapter = recap of everything
-    d = os.path.join(CACHE, "job")
-    shutil.rmtree(d, ignore_errors=True)
-    os.makedirs(d)
-    acc, ids = f"{d}/final.mp4", []
+    with lock:
+        st["job"] = {"key": key, "outline": outline, "scenes": ids}
+        save()
+    backup_state()
     try:
-        for i, ch in enumerate(chs):
+        for i in range(len(ids), len(chs)):
             while paused.is_set() and not stop.is_set():
                 time.sleep(2)
             if stop.is_set():
                 say("⏹ تم إيقاف الفيديو الحالي.")
                 return
+            ch = chs[i]
             say(f"📖 الفصل {i + 1}/{len(chs)}: {ch['title']}")
-            ch["narration"] = narrate(topic, title, chs, i, words)
+            if not ch.get("narration"):
+                ch["narration"] = narrate(topic, title, chs, i, words)
             scene = f"{d}/s{i}.mp4"
             make_scene(ch, parts, i if i < len(parts) else None, title, i, len(chs), d, scene)
             ids.append(upload(STORAGE, scene, f"{title} | {i + 1}/{len(chs)}"))
             append(acc, scene, d)
+            with lock:                                 # checkpoint: scene is safe in storage
+                st["job"]["scenes"] = ids
+                save()
+            backup_state()
         if shrink(acc):
             say(f"🗜 الفيديو عدّى {MAX_UPLOAD // 1048576}MB فاتضغط تلقائياً.")
         total = dur(acc)
@@ -543,6 +653,9 @@ def produce(topic, minutes, outline=None):
         rec = {"topic": topic, "title": title, "final": fid, "scenes": ids, "seconds": int(total)}
         with lock:
             st["done"].append(rec)
+            st["job"] = None
+            save()
+        backup_state()
         say("LOG " + json.dumps(rec, ensure_ascii=False), STORAGE)
     finally:
         shutil.rmtree(d, ignore_errors=True)
@@ -555,15 +668,25 @@ def worker():
             time.sleep(2)
         busy.set()
         try:
-            produce(topic, mins, outline)
-        except Exception as e:
-            traceback.print_exc()
-            say(f"❌ فشل ({topic}): {str(e)[:300]}")
+            for attempt in range(3):               # transient failures resume from the last saved chapter
+                try:
+                    produce(topic, mins, outline)
+                    break
+                except Exception as e:
+                    traceback.print_exc()
+                    if attempt < 2 and not stop.is_set():
+                        say(f"⚠️ تعثّر ({str(e)[:150]}) - إعادة المحاولة {attempt + 2}/3 من آخر فصل محفوظ بعد 30 ثانية.")
+                        time.sleep(30)
+                        continue
+                    say(f"❌ فشل ({topic}): {str(e)[:300]}")
+                    break
         finally:
             with lock:
                 if [topic, mins, outline] in st["pending"]:
                     st["pending"].remove([topic, mins, outline])
+                st["job"] = None
                 save()
+            backup_state()
             busy.clear()
             stop.clear()
 
@@ -783,13 +906,16 @@ def handle(text):
         say(f"الحالة: {'يعمل' if busy.is_set() else 'خامل'} | "
             f"{'متوقف مؤقتاً' if paused.is_set() else 'نشط'} | "
             f"المدة الافتراضية: {st.get('minutes', DEFAULT_MIN)}د | "
-            f"في الانتظار: {len(st['pending'])} | منتهي: {len(st['done'])}")
+            f"في الانتظار: {len(st['pending'])} | منتهي: {len(st['done'])}"
+            + (f" | الجاري: {len(st['job']['scenes'])}/{len(st['job']['outline']['chapters'])} فصل" if st.get("job") else ""))
     else:
         say(HELP)
 
 
 def main():
+    restore_backup()
     load()
+    threading.Thread(target=backup_loop, daemon=True).start()
     threading.Thread(target=worker, daemon=True).start()
     warn = []
     if not (shutil.which("ffmpeg") and shutil.which("ffprobe")):
@@ -798,6 +924,8 @@ def main():
         warn.append(f"⚠️ ملف الخط مش موجود ({FONT}) - النص العربي مش هيظهر صح")
     if arabic_reshaper is None:
         warn.append("⚠️ ثبّت arabic-reshaper و python-bidi لعرض العربي")
+    if st.get("job"):
+        warn.append("🔁 لقيت فيديو ناقص هيكمل تلقائياً من آخر فصل محفوظ.")
     say("🤖 البوت اشتغل.\n" + HELP + ("\n" + "\n".join(warn) if warn else ""))
     try:
         send_kb("القائمة 👇", MENU)
