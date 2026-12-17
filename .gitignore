@@ -1,0 +1,10 @@
+# secrets - NEVER commit these
+.env
+*.env
+
+# runtime data
+cache/
+*.mp4
+*.mp3
+__pycache__/
+*.pyc
